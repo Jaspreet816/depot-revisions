@@ -1,0 +1,13 @@
+.build/
+build/
+Depot.app/
+.DS_Store
+
+# Private: never publish
+Drive data/
+client_secret*.json
+*.apps.googleusercontent.com.json
+
+# Working files, only useful on the original Mac
+design/
+scripts/demo.sh
