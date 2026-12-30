@@ -17,8 +17,8 @@ cat > $APP/Contents/Info.plist <<'P'
 <key>CFBundleExecutable</key><string>Depot</string>
 <key>CFBundleIconFile</key><string>Depot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.1</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.3.2</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

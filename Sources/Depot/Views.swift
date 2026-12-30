@@ -541,6 +541,15 @@ func tally(_ rows: [FileRow]) -> String {
     return [(n([.added]), "added"), (n([.updated, .behind, .clash]), "updated"), (moved.count - renamed, "moved"), (renamed, "renamed"), (n([.missing, .marked]), "deleted")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
 }
 
+struct DraftField: View {
+    @ObservedObject var draft: Draft
+    var body: some View {
+        TextField("What did you change?", text: $draft.text, axis: .vertical).textFieldStyle(.plain).lineLimit(2...4)
+            .padding(.horizontal, 10).padding(.vertical, 8).background(Ink.field, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.edge)).accessibilityLabel("Note for this submit")
+    }
+}
+
 struct SubmitMenu: View {
     @ObservedObject var state: ProjectState
     @Environment(\.dismiss) private var dismiss
@@ -551,9 +560,7 @@ struct SubmitMenu: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Submit to \(state.store)").font(.system(size: 16, weight: .semibold))
-                TextField("What did you change?", text: $state.note, axis: .vertical).textFieldStyle(.plain).lineLimit(2...4)
-                    .padding(.horizontal, 10).padding(.vertical, 8).background(Ink.field, in: RoundedRectangle(cornerRadius: 5))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.edge)).accessibilityLabel("Note for this submit")
+                DraftField(draft: state.draft)
                 if state.project.isDrive { HStack(spacing: 3) {
                     Toggle("Keep my files checked out after submitting", isOn: $state.keepOut).toggleStyle(Tick()).padding(.leading, -5)
                     Text("Keep my files checked out after submitting").onTapGesture { state.keepOut.toggle() }.accessibilityHidden(true)

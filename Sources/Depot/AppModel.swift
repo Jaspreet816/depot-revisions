@@ -32,12 +32,17 @@ final class Gate: @unchecked Sendable {
     func open() -> Bool { lock.lock(); defer { lock.unlock() }; guard Date().timeIntervalSince(last) > 0.07 else { return false }; last = Date(); return true }
 }
 
+/// The note for the next submit, while it is being typed.
+@MainActor final class Draft: ObservableObject { @Published var text = "" }
+
 @MainActor final class ProjectState: ObservableObject, Identifiable {
     @Published var project: Project
     @Published var changes: [Change] = []
     @Published var manifest = Manifest()
     @Published var excluded: Set<String> = []
-    @Published var note = ""
+    /// Kept apart from the rest, so typing redraws only the note box and not every list of files.
+    let draft = Draft()
+    var note: String { get { draft.text } set { draft.text = newValue } }
     @Published var problem: String?
     @Published var scanning = false
     @Published var scanned = false
