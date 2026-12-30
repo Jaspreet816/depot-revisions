@@ -22,6 +22,36 @@ public final class AwayList: @unchecked Sendable {
     public func remove(_ p: [String]) throws { try change { $0.subtract(p) } }
 }
 
+/// The submitted version of each file that this computer last had. It tells a file that is new from another computer apart from one deleted here,
+/// and an edit made here apart from a copy that is only out of date.
+public final class SeenList: @unchecked Sendable {
+    struct Base: Codable, Equatable { var hash: String; var size: Int64; var mtime: Int64 }
+    private let file: URL, lock = NSLock()
+    private var items: [String: Base], started: Bool
+    public init(_ file: URL) {
+        self.file = file
+        let d = try? JSONDecoder().decode([String: Base].self, from: Data(contentsOf: file))
+        items = d ?? [:]; started = d != nil
+    }
+    func all() -> [String: Base] { lock.lock(); defer { lock.unlock() }; return items }
+    func change(_ f: (inout [String: Base]) -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        var n = items; f(&n)
+        guard n != items || !started else { return }
+        try JSONEncoder().encode(n).write(to: file, options: .atomic)
+        items = n; started = true
+    }
+    /// A project from before this list existed: this computer had everything in it.
+    func start(_ m: Manifest, _ p: Project) throws {
+        lock.lock(); let go = !started; lock.unlock()
+        guard go else { return }
+        try change { l in if p.hasSubmitted { for (k, r) in m.files where !r.deleted { l[k] = Base(hash: r.hash, size: r.size, mtime: r.mtime) } } }
+    }
+    func set(_ path: String, _ hash: String, _ st: FileStat) { try? change { $0[path] = Base(hash: hash, size: st.size, mtime: st.mtime) } }
+    /// With this, a file another computer deleted counts as a new one.
+    public func forget(_ paths: [String]) throws { try change { l in paths.forEach { l[$0] = nil } } }
+}
+
 public struct TransferOutcome: Sendable {
     public var done: [String] = []
     public var failures: [(path: String, message: String)] = []
@@ -48,7 +78,7 @@ extension Engine {
         if FileManager.default.fileExists(atPath: to.path) {
             seen = try Self.stat(to.path).0
             let h = try Self.hash(to)
-            if h == rec.hash { return }
+            if h == rec.hash { seen.map { self.seen?.set(path, h, $0) }; return }
             guard replace || rec.older.contains(where: { $0.hash == h }) else { throw DepotError.alreadyHere }
         }
         try Self.makeParent(to)
@@ -62,6 +92,7 @@ extension Engine {
         }
         // moveItem refuses if something appeared there meanwhile.
         try FileManager.default.moveItem(at: tmp, to: to)
+        if let st = try? Self.stat(to.path).0 { self.seen?.set(path, rec.hash, st) }
     }
 
     /// Reads the whole local file and confirms it is exactly what was submitted.
@@ -95,7 +126,8 @@ extension Engine {
         try checkFolders()
         let m = try loadManifest()
         let list = paths.filter { m.files[$0].map { !$0.deleted } ?? false }
-        let total = list.reduce(Int64(0)) { $0 + m.files[$1]!.size }
+        let follow = toFollow(m)
+        let total = list.reduce(Int64(0)) { $0 + (follow[$1] == nil ? m.files[$1]!.size : 0) }
         try checkSpace(total)
         let meter = Meter(total: total, progress)
         var out = TransferOutcome()
@@ -104,6 +136,7 @@ extension Engine {
             do {
                 try checkFolders()
                 let rec = m.files[p]!, from = current.appendingPathComponent(p)
+                if let a = follow[p], try self.follow(a, p, rec) { out.done.append(p); continue }
                 var got: Int64 = 0
                 try await place(p, rec, replace: replace, remove: remove) { tmp in _ = try Self.verifiedCopy(from, tmp) { try Task.checkCancellation(); got += $0; meter.set(p, got) } }
                 out.done.append(p)

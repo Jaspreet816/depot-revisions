@@ -3,22 +3,36 @@ import Foundation
 
 public struct DriveAccountInfo: Sendable, Equatable { public var email: String; public var used: Int64; public var limit: Int64? }
 
-struct DriveFile: Decodable, Sendable { var id: String; var name: String?; var size: String?; var md5Checksum: String?; var sha256Checksum: String?; var trashed: Bool? }
+struct DriveFile: Decodable, Sendable { var id: String; var name: String?; var size: String?; var md5Checksum: String?; var sha256Checksum: String?; var trashed: Bool?; var modifiedTime: String?; var parents: [String]?
+    var modified: Date? {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return modifiedTime.flatMap { f.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
+    }
+}
 
 struct UploadSession: Codable, Sendable, Equatable { var id: String; var url: URL; var size: Int64; var mtime: Int64; var parent: String }
 
 /// The few Google Drive calls Depot needs, with retries.
 public final class DriveAPI: @unchecked Sendable {
-    let tokens: TokenSource, base: URL, chunk: Int, retryUnit: Double
+    let tokens: TokenSource, base: URL, chunk: Int, small: Int64, retryUnit: Double
     private let session: URLSession
+    private let lock = NSLock()
+    private var ahead: TimeInterval = 0, slowed = false
+    /// Google asked for fewer requests at once.
+    var limited: Bool { get { lock.withLock { slowed } } set { lock.withLock { slowed = newValue } } }
+    /// The time by Google's clock, so computers with wrong clocks still agree.
+    var now: Date { Date().addingTimeInterval(lock.withLock { ahead }) }
+    private static let clock: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "GMT"); f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"; return f
+    }()
     static let folderType = "application/vnd.google-apps.folder"
-    static let fields = "id,name,size,md5Checksum,sha256Checksum,trashed"
+    static let fields = "id,name,size,md5Checksum,sha256Checksum,trashed,modifiedTime,parents"
 
-    /// `chunk` must be a multiple of 256 KB.
-    public init(tokens: TokenSource, endpoints: GoogleEndpoints = .init(), chunk: Int = 8 << 20, retryUnit: Double = 1) {
-        self.tokens = tokens; base = endpoints.api; self.chunk = chunk; self.retryUnit = retryUnit
+    /// `chunk` must be a multiple of 256 KB. Files up to 5 MB, the most Google allows, are sent in one request.
+    public init(tokens: TokenSource, endpoints: GoogleEndpoints = .init(), chunk: Int = 8 << 20, small: Int = 5_000_000, retryUnit: Double = 1) {
+        self.tokens = tokens; base = endpoints.api; self.chunk = chunk; self.small = Int64(min(chunk, small)); self.retryUnit = retryUnit
         let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 90; c.httpMaximumConnectionsPerHost = 8
+        c.timeoutIntervalForRequest = 90; c.httpMaximumConnectionsPerHost = 32
         session = URLSession(configuration: c)
     }
 
@@ -42,10 +56,11 @@ public final class DriveAPI: @unchecked Sendable {
         let reason = e?.errors?.first?.reason ?? ""
         switch r.statusCode {
         case 401: return .reauth
-        case 403 where ["rateLimitExceeded", "userRateLimitExceeded"].contains(reason): return .retry
+        case 403 where ["rateLimitExceeded", "userRateLimitExceeded"].contains(reason): limited = true; return .retry
         case 403 where reason == "storageQuotaExceeded": throw DriveError.storageFull
         case 403 where reason == "insufficientPermissions": throw DriveError.missingPermission
-        case 408, 429, 500...599: return .retry
+        case 429: limited = true; return .retry
+        case 408, 500...599: return .retry
         default: throw DriveError.refused(r.statusCode, e?.message ?? "no details")
         }
     }
@@ -56,25 +71,27 @@ public final class DriveAPI: @unchecked Sendable {
         do {
             let d: Data, resp: URLResponse
             if let body { (d, resp) = try await session.upload(for: r, from: body, delegate: sent) } else { (d, resp) = try await session.data(for: r) }
-            return (d, resp as! HTTPURLResponse)
+            let h = resp as! HTTPURLResponse
+            if let t = h.value(forHTTPHeaderField: "Date").flatMap(Self.clock.date) { lock.withLock { ahead = t.timeIntervalSinceNow } }
+            return (d, h)
         } catch let e as URLError {
             if e.code == .cancelled || Task.isCancelled { throw CancellationError() }
             return nil
         }
     }
 
-    func send(_ method: String, _ url: URL, headers: [String: String] = [:], body: Data? = nil, ok: Set<Int> = [200]) async throws -> (Data, HTTPURLResponse) {
+    func send(_ method: String, _ url: URL, headers: [String: String] = [:], body: Data? = nil, ok: Set<Int> = [200], sent: UploadWatcher? = nil) async throws -> (Data, HTTPURLResponse) {
         var r = URLRequest(url: url); r.httpMethod = method
         headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
         var token = try await tokens.token(), reauthed = false
         for attempt in 0..<6 {
             if attempt > 0 { try await pause(attempt - 1) }
-            guard var (d, resp) = try await once(r, body, token) else { continue }
+            guard var (d, resp) = try await once(r, body, token, sent) else { continue }
             var v = try judge(resp, d, ok)
             if v == .reauth {
                 guard !reauthed else { throw DriveError.signInExpired }
                 reauthed = true; token = try await tokens.token(rejected: token)
-                guard let again = try await once(r, body, token) else { continue }
+                guard let again = try await once(r, body, token, sent) else { continue }
                 (d, resp) = again; v = try judge(resp, d, ok)
                 if v == .reauth { throw DriveError.signInExpired }
             }
@@ -124,6 +141,19 @@ public final class DriveAPI: @unchecked Sendable {
         return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
+    /// Every file directly inside a folder, oldest first.
+    func files(in parent: String) async throws -> [DriveFile] {
+        struct R: Decodable { var files: [DriveFile]; var nextPageToken: String? }
+        var out: [DriveFile] = [], page: String?
+        repeat {
+            var q = ["q": "'\(parent)' in parents and trashed = false and mimeType != '\(Self.folderType)'", "orderBy": "createdTime", "pageSize": "200", "fields": "nextPageToken,files(\(Self.fields))"]
+            q["pageToken"] = page
+            let r: R = try json(try await send("GET", url("drive/v3/files", q)).0)
+            out += r.files; page = r.nextPageToken
+        } while page != nil
+        return out
+    }
+
     /// Nil when the file no longer exists.
     func info(_ id: String) async throws -> DriveFile? {
         let (d, r) = try await send("GET", url("drive/v3/files/\(id)", ["fields": Self.fields]), ok: [200, 404])
@@ -131,8 +161,9 @@ public final class DriveAPI: @unchecked Sendable {
     }
 
     /// Uses an ID made beforehand, so a repeated request can't create two.
-    func create(_ name: String, in parent: String, folder: Bool) async throws -> String {
-        let id = try await newIDs(1)[0]
+    func create(_ name: String, in parent: String, folder: Bool, id ready: String? = nil) async throws -> String {
+        let id: String
+        if let ready { id = ready } else { id = try await newIDs(1)[0] }
         var m: [String: Any] = ["id": id, "name": name, "parents": [parent]]
         m["mimeType"] = folder ? Self.folderType : "application/json"
         _ = try await send("POST", url("drive/v3/files", ["fields": "id"]), headers: jsonType, body: JSONSerialization.data(withJSONObject: m), ok: [200, 409])
@@ -146,7 +177,7 @@ public final class DriveAPI: @unchecked Sendable {
         return r.1.statusCode == 200
     }
     @discardableResult func move(_ id: String, from: String, to: String, name: String) async throws -> Bool {
-        try await patch(id, from == to ? [:] : ["addParents": to, "removeParents": from], ["name": name])
+        try await patch(id, from == to ? [:] : from.isEmpty ? ["addParents": to] : ["addParents": to, "removeParents": from], ["name": name])
     }
     @discardableResult func trash(_ id: String) async throws -> Bool { try await patch(id, [:], ["trashed": true]) }
     func untrash(_ id: String) async throws -> Bool { try await patch(id, [:], ["trashed": false]) }
@@ -178,12 +209,40 @@ public final class DriveAPI: @unchecked Sendable {
         throw DriveError.offline
     }
 
+    private func about(_ id: String, _ name: String, _ parent: String, _ stat: FileStat) throws -> Data {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]   // ends in Z, which Google requires
+        let when = f.string(from: Date(timeIntervalSince1970: Double(stat.mtime) / 1e9))
+        return try JSONSerialization.data(withJSONObject: ["id": id, "name": name, "parents": [parent], "modifiedTime": when] as [String: Any])
+    }
+
+    // MARK: Small upload
+
+    /// Sends a small file in one request, name and contents together. The ID is made beforehand, so a repeated request can't create two.
+    func uploadSmall(_ file: URL, id: String, name: String, parent: String, stat: FileStat, sent: @escaping @Sendable (Int64) -> Void) async throws -> (DriveFile, sha256: String) {
+        sent(0)
+        let d = try Data(contentsOf: file)
+        guard Int64(d.count) == stat.size else { throw DepotError.changedWhileCopying }
+        let edge = "depot-" + UUID().uuidString
+        var b = Data("--\(edge)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+        b.append(try about(id, name, parent, stat)); b.append(Data("\r\n--\(edge)\r\n\r\n".utf8))
+        let head = Int64(b.count), size = stat.size
+        b.append(d); b.append(Data("\r\n--\(edge)--\r\n".utf8))
+        let (reply, r) = try await send("POST", url("upload/drive/v3/files", ["uploadType": "multipart", "fields": Self.fields]),
+                                        headers: ["Content-Type": "multipart/related; boundary=\(edge)"], body: b, ok: [200, 409],
+                                        sent: UploadWatcher { sent(max(0, min($0 - head, size))) })
+        // 409: it did arrive, but the answer got lost.
+        let got: DriveFile
+        if r.statusCode == 409 { guard let f = try await info(id) else { throw DriveError.checksum }; got = f } else { got = try json(reply) }
+        let mine = SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined()
+        guard got.sha256Checksum.map({ $0 == mine }) ?? got.md5Checksum.map({ $0 == Insecure.MD5.hash(data: d).map { String(format: "%02x", $0) }.joined() }) ?? false else { throw DriveError.checksum }
+        sent(size)
+        return (got, mine)
+    }
+
     // MARK: Resumable upload
 
     func startUpload(id: String, name: String, parent: String, stat: FileStat) async throws -> UploadSession {
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]   // ends in Z, which Google requires
-        let when = f.string(from: Date(timeIntervalSince1970: Double(stat.mtime) / 1e9))
-        let m = try JSONSerialization.data(withJSONObject: ["id": id, "name": name, "parents": [parent], "modifiedTime": when] as [String: Any])
+        let m = try about(id, name, parent, stat)
         let r = try await send("POST", url("upload/drive/v3/files", ["uploadType": "resumable", "fields": Self.fields]),
                                headers: jsonType.merging(["X-Upload-Content-Length": "\(stat.size)"]) { a, _ in a }, body: m).1
         guard let l = r.value(forHTTPHeaderField: "Location"), let u = URL(string: l) else { throw DriveError.refused(200, "no upload address") }

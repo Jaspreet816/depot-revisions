@@ -58,7 +58,22 @@ final class Gate: @unchecked Sendable {
     @Published var missingIsFine = false
     /// What is running now: Uploading, Copying, Downloading or Checking.
     @Published private(set) var verb = ""
-    private let away: AwayList, marks: AwayList
+    private let away: AwayList, marks: AwayList, seen: SeenList
+    /// Submitted by another computer and never on this Mac.
+    @Published private(set) var fresh: [String] = []
+    /// Still here, but deleted by another computer.
+    @Published private(set) var gone: [Change] = []
+    /// Moved by another computer, and still in the old place here.
+    @Published private(set) var moving: [Change] = []
+    /// Who has which file checked out.
+    @Published private(set) var holders: [String: Holder] = [:]
+    @Published private(set) var checking = false
+    /// Files waiting for a yes before they are taken over from another computer.
+    @Published var taking: [String] = []
+    /// Keep files checked out after submitting them.
+    @Published var keepOut = false
+    /// The ticks to go back to, when the submit menu was opened for a few chosen files.
+    private var ticksBefore: Set<String>?
     /// Older versions that were already unticked once, so a submit doesn't put them back by accident.
     private var held: Set<String> = []
     private var pictured: Set<String> = []
@@ -73,22 +88,23 @@ final class Gate: @unchecked Sendable {
         project = p; id = p.id; self.account = account; self.folder = folder
         away = AwayList(folder.appendingPathComponent("away-\(p.id.uuidString).json")); awayPaths = away.paths
         marks = AwayList(folder.appendingPathComponent("marked-\(p.id.uuidString).json")); markedPaths = marks.paths
+        seen = SeenList(folder.appendingPathComponent("seen-\(p.id.uuidString).json"))
         watch()
     }
 
     private var drive: DriveEngine {
         if let engine { return engine }
-        let e = DriveEngine(project, api: account.api, stateFolder: folder); engine = e; return e
+        let e = DriveEngine(project, api: account.api, stateFolder: folder, fleet: account.fleet, seen: seen); engine = e; return e
     }
     /// Call when the project's settings or the sign-in changed.
-    func reset() { engine = nil; lastSync = .distantPast }
+    func reset() { engine = nil; holders = [:]; lastSync = .distantPast }
     var place: String { project.isDrive ? "Google Drive, Depot/\(project.name)" : (project.storeURL.path as NSString).abbreviatingWithTildeInPath }
     func canRestore(_ path: String, _ rev: Int) -> Bool {
         project.isDrive ? DriveEngine.driveID(path, rev: rev, in: manifest) != nil : Engine(project).location(of: path, rev: rev, in: manifest) != nil
     }
 
     /// What Submit sends: the files ticked in the submit menu.
-    var chosen: [Change] { changes.filter { !excluded.contains($0.path) } }
+    var chosen: [Change] { changes.filter { !excluded.contains($0.path) && !isTaken($0.from ?? $0.path) && !isTaken($0.path) } }
     enum Menu: Identifiable {
         case submit, revert(Set<String>)
         var id: String { if case .submit = self { "submit" } else { "revert" } }
@@ -101,7 +117,10 @@ final class Gate: @unchecked Sendable {
     var looksEmpty: Bool {
         guard !missingIsFine, problem == nil else { return false }
         let live = manifest.files.filter { !$0.value.deleted && !awayPaths.contains($0.key) }.count
-        return live > 0 && changes.filter { $0.kind == .deleted && !$0.marked }.count >= live
+        let missing = changes.filter { $0.kind == .deleted && !$0.marked }.count
+        // New files next to ones kept only in Drive are just new files.
+        guard missing > 0 || awayPaths.isEmpty else { return false }
+        return live > 0 && missing + fresh.count >= live
     }
     var storedFiles: [String] { manifest.files.filter { !$0.value.deleted }.map(\.key) }
     /// The project folder itself was removed, but the place it was in still exists.
@@ -124,37 +143,40 @@ final class Gate: @unchecked Sendable {
         if submitting { return }
         if scanning { rescan = true; return }
         scanning = true
-        let cache = cache, gone = away.paths, marked = marks.paths
+        let cache = cache, hidden = away.paths, marked = marks.paths
         Task {
-            let r: Result<(changes: [Change], manifest: Manifest), Error>
+            let r: Result<Scan, Error>
             if project.isDrive {
                 let e = drive
                 do {
-                    if account.status == .connected, Date().timeIntervalSince(lastSync) > 60 {
+                    if account.status == .connected, Date().timeIntervalSince(lastSync) > 50 {
                         // Being offline or signed out is fine here: the last known history is used.
                         do { try await e.sync(); lastSync = Date() } catch let d as DriveError { account.note(d) }
+                        await account.look()
                     }
-                    r = .success(try await e.changes(cache: cache, away: gone, marked: marked))
+                    let h = await account.fleet.holders(project.name); if h != holders { holders = h }
+                    r = .success(try await e.changes(cache: cache, away: hidden, marked: marked))
                 } catch { account.note(error); r = .failure(error) }
             } else {
-                let engine = Engine(project)
-                r = await Task.detached { Result { try engine.changes(cache: cache, away: gone, marked: marked) } }.value
+                let engine = Engine(project, seen: seen)
+                r = await Task.detached { Result { try engine.changes(cache: cache, away: hidden, marked: marked) } }.value
             }
             scanning = false
             if !submitting {
                 switch r {
                 case .success(let v):
-                    changes = v.changes; manifest = v.manifest; problem = nil; scanned = true
+                    changes = v.changes; manifest = v.manifest; fresh = v.fresh; gone = v.gone; moving = v.moving; problem = nil; scanned = true
                     // Files that came back some other way are no longer "in Drive only".
                     let back = away.paths.filter { FileManager.default.fileExists(atPath: project.source + "/" + $0) }
                     let live = { (p: String) in v.manifest.files[p].map { !$0.deleted } ?? false }
+                    try? away.insert(v.manifest.follow(away.paths))   // still only in Drive, in its new place
                     try? away.remove(back + away.paths.filter { !live($0) }); awayPaths = away.paths
                     try? marks.remove(marks.paths.filter { !live($0) }); markedPaths = marks.paths
-                    let wait = Set(v.changes.filter(\.behind).map(\.path))
+                    let wait = Set(v.changes.filter { $0.behind || $0.clash }.map(\.path))
                     excluded.formUnion(wait.subtracting(held)); held = wait
                     excluded.formIntersection(v.changes.map(\.path))
                     savePictures()
-                case .failure(let e): changes = []; problem = e.localizedDescription
+                case .failure(let e): changes = []; fresh = []; gone = []; moving = []; problem = e.localizedDescription
                 }
             }
             if rescan { rescan = false; refresh() }
@@ -164,23 +186,23 @@ final class Gate: @unchecked Sendable {
     func submit() {
         let files = chosen, text = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !files.isEmpty, !submitting else { return }
-        submitting = true; banner = nil; stop = StopFlag(); verb = project.isDrive ? "Uploading" : "Copying"
-        let engine = Engine(project), stop = stop, drive = project.isDrive ? drive : nil
+        submitting = true; banner = nil; stop = StopFlag(); verb = files.allSatisfy { $0.from != nil } ? "Moving" : files.contains { $0.from != nil } ? "Submitting" : project.isDrive ? "Uploading" : "Copying"
+        let engine = Engine(project, seen: seen), stop = stop, drive = project.isDrive ? drive : nil, keepOut = keepOut, by = Hub.shared.computer
         let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Submitting files")
         task = Task {
             let gate = Gate()
             let r: Result<SubmitOutcome, Error>
             if let drive {
                 do {
-                    r = .success(try await drive.submit(files, note: text) { [weak self] p in
+                    r = .success(try await drive.submit(files, note: text, keepOut: keepOut, progress: { [weak self] p in
                         guard gate.open() else { return }
                         Task { @MainActor in if self?.submitting == true { self?.progress = p } }
-                    })
+                    }))
                 } catch { account.note(error); r = .failure(error is CancellationError ? DepotError.cancelled : error) }
                 account.check()
             } else { r = await Task.detached {
                 Result {
-                    try engine.submit(files, note: text, progress: { [weak self] p in
+                    try engine.submit(files, note: text, by: by, progress: { [weak self] p in
                         guard gate.open() else { return }
                         Task { @MainActor in if self?.submitting == true { self?.progress = p } }
                     }, isCancelled: { stop.isSet })
@@ -200,7 +222,7 @@ final class Gate: @unchecked Sendable {
                     if o.failures.isEmpty && !o.cancelled { note = "" }
                     let n = s.files.count == 1 ? "1 file" : "\(s.files.count) files"
                     if o.failures.isEmpty && !o.cancelled {
-                        banner = Banner(text: "Submit #\(s.number) done, \(n)." + (project.isDrive ? " Uploaded and checked." : inDrive ? " Google Drive is uploading in the background." : ""))
+                        banner = Banner(text: "Submit #\(s.number) done, \(n)." + (files.allSatisfy { $0.from != nil } ? " Nothing had to be uploaded." : project.isDrive ? " Uploaded and checked." : inDrive ? " Google Drive is uploading in the background." : ""))
                     } else {
                         banner = Banner(text: (o.cancelled ? "Stopped. " : "") + "\(n) submitted. The rest are still listed below.",
                                         detail: o.failures.map { "\($0.path): \($0.message)" }, isError: !o.failures.isEmpty)
@@ -216,7 +238,7 @@ final class Gate: @unchecked Sendable {
 
     /// Keeps a small picture of each submitted version, so an edited file can be compared with it later.
     private func savePictures() {
-        let changed = Set(changes.map(\.path)), folder = pictures, source = project.source
+        let changed = Set(changes.map(\.path) + fresh + moving.map(\.path)), folder = pictures, source = project.source
         let list = manifest.files.filter { !$0.value.deleted && !changed.contains($0.key) && !awayPaths.contains($0.key) && Pictures.isVisual($0.key) && !pictured.contains("\($0.key)|\($0.value.rev)") }
             .prefix(200).map { SubmittedFile(path: $0.key, kind: .updated, rev: $0.value.rev, size: $0.value.size) }
             .filter { pictured.insert("\($0.path)|\($0.rev)"); return !FileManager.default.fileExists(atPath: Pictures.saved(folder, $0.path, $0.rev).path) }
@@ -251,10 +273,14 @@ final class Gate: @unchecked Sendable {
     func revert(_ paths: [String]) {
         guard !submitting else { return }
         do { try marks.remove(paths); markedPaths = marks.paths } catch { banner = Banner(text: error.localizedDescription, isError: true); return }
+        let moves = changes.filter { $0.from != nil && paths.contains($0.path) }, rest = paths.filter { p in !moves.contains { $0.path == p } }
         run("Reverting", paths) { [away] drive, engine, show in
-            if let drive { return try await drive.get(paths, away: away, replace: true, progress: show) }
-            return try await Task.detached { try await engine.get(paths, away: away, replace: true, progress: show) }.value
-        } done: { "\(fileCount($0)) back to the last submitted version." }
+            let back = await Task.detached { engine.moveBack(moves) }.value
+            guard !rest.isEmpty else { return back }
+            var out = drive != nil ? try await drive!.get(rest, away: away, replace: true, progress: show)
+                : try await Task.detached { try await engine.get(rest, away: away, replace: true, progress: show) }.value
+            out.done += back.done; out.failures += back.failures; return out
+        } done: { rest.isEmpty ? "\(fileCount($0)) back in the old place." : "\(fileCount($0)) back to the last submitted version." }
     }
     /// Nothing is deleted until the next submit.
     func mark(_ paths: [String]) {
@@ -263,7 +289,7 @@ final class Gate: @unchecked Sendable {
     }
     /// Files already missing need no confirming: there is no local copy to remove.
     func removeFromWorkspace(_ rows: [FileRow]) {
-        let missing = rows.filter { $0.state == .missing }.map(\.path)
+        let missing = rows.filter { $0.state == .missing || $0.state == .new }.map(\.path)
         if !missing.isEmpty { markStoredOnly(missing) }
         removing = rows.filter { $0.state == .same }.map(\.path)
     }
@@ -276,7 +302,7 @@ final class Gate: @unchecked Sendable {
                      done: @escaping (Int) -> String) {
         guard !paths.isEmpty, !submitting else { return }
         submitting = true; banner = nil; self.verb = verb
-        let engine = Engine(project), drive = project.isDrive ? drive : nil, gate = Gate()
+        let engine = Engine(project, seen: seen), drive = project.isDrive ? drive : nil, gate = Gate()
         let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: verb)
         task = Task {
             do {
@@ -293,16 +319,63 @@ final class Gate: @unchecked Sendable {
         }
     }
 
-    func checkNow() { lastSync = .distantPast; refresh() }
+    // MARK: Other computers
+
+    func isTaken(_ path: String) -> Bool { holders[path]?.mine == false }
+    /// "Office PC", when all of these came from one computer.
+    func source(of paths: [String]) -> String? {
+        var left = Set(paths), names: Set<String?> = []
+        for s in manifest.submits.reversed() where !left.isEmpty {
+            let hit = s.files.filter { left.contains($0.path) }
+            if !hit.isEmpty { names.insert(s.by); left.subtract(hit.map(\.path)) }
+        }
+        return names.count == 1 ? names.first! : nil
+    }
+    func checkOut(_ paths: [String], takeOver: Bool = false) {
+        fleet(takeOver ? "Taking over \(fileCount(paths.count))…" : "Checking out \(fileCount(paths.count))…", paths) { fleet, name in
+            let no = try await fleet.checkOut(paths, in: name, takeOver: takeOver)
+            guard let first = no.values.first else { return nil }
+            return no.count == 1 ? "\(first) already has “\((no.keys.first! as NSString).lastPathComponent)” checked out." : "\(fileCount(no.count)) are already checked out on another computer."
+        }
+    }
+    func undoCheckOut(_ paths: [String]) { fleet("Undoing check out…", paths) { try await $0.undoCheckOut(paths, in: $1); return nil } }
+    private func fleet(_ text: String, _ paths: [String], _ work: @escaping (Fleet, String) async throws -> String?) {
+        guard project.isDrive, !paths.isEmpty, !checking else { return }
+        let f = account.fleet, name = project.name
+        checking = true; banner = Banner(text: text, busy: true)
+        Task {
+            do { let m = try await work(f, name); banner = m.map { Banner(text: $0, isError: true) } }
+            catch { account.note(error); banner = Banner(text: error.localizedDescription, isError: true) }
+            holders = await f.holders(name); checking = false
+        }
+    }
+    /// Opens the submit menu for some files only, or for every change.
+    func openSubmit(_ paths: [String] = []) {
+        if !paths.isEmpty { ticksBefore = excluded; excluded = Set(changes.map(\.path)).subtracting(paths) }
+        menu = .submit
+    }
+    func submitClosed() { if let t = ticksBefore { excluded = t; ticksBefore = nil } }
+    /// For files another computer deleted.
+    func trashGone(_ paths: [String]) {
+        for p in paths {
+            do { try Engine.toTrash(URL(fileURLWithPath: project.source).appendingPathComponent(p)) } catch { banner = Banner(text: error.localizedDescription, isError: true) }
+        }
+        refresh()
+    }
+    func keepGone(_ paths: [String]) {
+        do { try seen.forget(paths); refresh() } catch { banner = Banner(text: error.localizedDescription, isError: true) }
+    }
+
+    func checkNow() { lastSync = .distantPast; Task { if project.isDrive { await account.look(now: true) }; refresh() } }
     func cancel() { stop.set(); task?.cancel() }
 
-    func restore(_ path: String, rev: Int) {
+    func restore(_ path: String, rev: Int, at: String? = nil) {
         let engine = Engine(project), drive = project.isDrive ? drive : nil
         if drive != nil { banner = Banner(text: "Downloading “\((path as NSString).lastPathComponent)”…", busy: true) }
         Task {
             let r: Result<URL, Error>
-            if let drive { do { r = .success(try await drive.restore(path, rev: rev)) } catch { account.note(error); r = .failure(error) } }
-            else { r = await Task.detached { Result { try engine.restore(path, rev: rev) } }.value }
+            if let drive { do { r = .success(try await drive.restore(path, rev: rev, at: at)) } catch { account.note(error); r = .failure(error) } }
+            else { r = await Task.detached { Result { try engine.restore(path, rev: rev, at: at) } }.value }
             switch r {
             case .success(let u):
                 banner = Banner(text: "Restored as “\(u.lastPathComponent)”.")
@@ -318,14 +391,13 @@ final class Gate: @unchecked Sendable {
     @Published var selection: UUID?
     @Published var editing: Project?
     @Published var loadError: String?
-    let account = DriveAccount()
+    let account: DriveAccount, id: String
     private let file: URL, folder: URL
 
-    init() {
-        let base = ProcessInfo.processInfo.environment["DEPOT_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? URL.applicationSupportDirectory.appendingPathComponent("Depot")
+    init(_ id: String, folder base: URL, key: ClientKey? = nil) {
+        self.id = id
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        folder = base
+        folder = base; account = DriveAccount(id, folder: base, key: key)
         file = base.appendingPathComponent("projects.json")
         if FileManager.default.fileExists(atPath: file.path) {
             do {

@@ -1,0 +1,6 @@
+tools/
+temp/
+release/
+bin/
+obj/
+.DS_Store

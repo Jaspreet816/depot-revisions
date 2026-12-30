@@ -1,16 +1,18 @@
 """A pretend Google Drive for tests. Keeps everything in memory. POST /_fault sets problems, GET /_tree lists files."""
-import hashlib, json, re, sys, threading, time, uuid
+import datetime, hashlib, json, re, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 FOLDER = "application/vnd.google-apps.folder"
+small = [0]
 lock = threading.RLock()
 files, sessions, made = {}, {}, set()
-fault = dict(drop=0, err503=0, full=False, revoked=False, expire=False, corrupt=0, lose_reply=0, slow=0, rate=0, scope=True, email="big@example.com", gone=0)
+fault = dict(drop=0, err503=0, full=False, revoked=False, expire=False, corrupt=0, lose_reply=0, slow=0, rate=0, crowd=0, scope=True, many=False, email="big@example.com", gone=0)
 tok = [1]; codes = {}
 
 def view(f):
     r = {k: f[k] for k in ("id", "name", "mimeType", "parents", "trashed")}
+    r["modifiedTime"] = datetime.datetime.fromtimestamp(f.get("at", 0), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     if f["mimeType"] != FOLDER:
         r.update(size=str(len(f["data"])), md5Checksum=hashlib.md5(f["data"]).hexdigest(), sha256Checksum=hashlib.sha256(f["data"]).hexdigest())
     return r
@@ -38,13 +40,14 @@ class H(BaseHTTPRequestHandler):
         with lock:
             if fault[k]: fault[k] -= 1; return True
     def authed(self):
-        if self.headers.get("Authorization") != f"Bearer t{tok[0]}": self.fail(401, "authError"); return False
+        got = self.headers.get("Authorization")
+        if got != f"Bearer t{tok[0]}" and not (fault["many"] and not fault["revoked"] and re.fullmatch(r"Bearer t\d+", got or "")): self.fail(401, "authError"); return False
         return True
 
     def do_GET(self):
         u = urlparse(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}; p = u.path
         if p == "/_tree":
-            with lock: return self.out(200, {"live": sorted(path(f) for f in files.values() if not f["trashed"] and f["mimeType"] != FOLDER),
+            with lock: return self.out(200, {"small": small[0], "live": sorted(path(f) for f in files.values() if not f["trashed"] and f["mimeType"] != FOLDER),
                 "trashed": sorted(f["name"] for f in files.values() if f["trashed"]),
                 "folders": sorted(path(f) for f in files.values() if f["mimeType"] == FOLDER)})
         if p == "/auth":
@@ -57,9 +60,9 @@ class H(BaseHTTPRequestHandler):
         if p == "/drive/v3/files/generateIds":
             ids = [uuid.uuid4().hex for _ in range(int(q["count"]))]; made.update(ids); return self.out(200, {"ids": ids})
         if p == "/drive/v3/files":
-            k = re.fullmatch(r"'([^']+)' in parents and trashed = false and mimeType = '(.+)'", q["q"])
+            k = re.fullmatch(r"'([^']+)' in parents and trashed = false and mimeType (!?=) '(.+)'", q["q"])
             if k:   # two to a page, so paging is tried too
-                r = sorted((view(f) for f in list(files.values()) if k[1] in f["parents"] and not f["trashed"] and f["mimeType"] == k[2]), key=lambda f: f["name"])
+                r = sorted((view(f) for f in list(files.values()) if k[1] in f["parents"] and not f["trashed"] and (f["mimeType"] == k[3]) == (k[2] == "=")), key=lambda f: f["name"])
                 a = int(q.get("pageToken", 0)); out = {"files": r[a:a+2]}
                 if len(r) > a + 2: out["nextPageToken"] = str(a + 2)
                 return self.out(200, out)
@@ -73,12 +76,19 @@ class H(BaseHTTPRequestHandler):
         self.out(200, f["data"] if q.get("alt") == "media" else view(f))
 
     def do_POST(self):
-        u = urlparse(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}; b = self.body()
+        u = urlparse(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if "multipart" in u.query and self.take("drop"): self.rfile.read(int(self.headers["Content-Length"]) // 2); return self.hang_up()
+        b = self.body()
         if u.path == "/_empty":
             with lock:
                 for i in [i for i, f in files.items() if f["trashed"]]: del files[i]
             return self.out(200, {})
         if u.path == "/_fault": fault.update(json.loads(b)); return self.out(200, {})
+        if u.path == "/revoke": fault["revoked"] = True; tok[0] += 1; return self.out(200, {})
+        if u.path == "/_age":   # as if nothing had been written for a while
+            with lock:
+                for f in files.values(): f["at"] -= json.loads(b)["seconds"]
+            return self.out(200, {})
         if u.path == "/token":
             f = {k: v[0] for k, v in parse_qs(b.decode()).items()}
             if fault["revoked"]: return self.out(400, {"error": "invalid_grant"})
@@ -91,15 +101,29 @@ class H(BaseHTTPRequestHandler):
             return self.out(200, {"access_token": f"t{tok[0]}", "refresh_token": "r", "expires_in": 3600, "scope": "https://www.googleapis.com/auth/drive.file" if fault["scope"] else "openid"})
         if not self.authed(): return
         if self.take("err503"): return self.fail(503, "backendError")
+        if "multipart" in u.query and self.take("crowd"): return self.fail(403, "userRateLimitExceeded")
+        kind = parse_qs(u.query).get("uploadType", [""])[0]; whole = None
+        if kind == "multipart":   # name and contents in one request
+            if fault["slow"]: time.sleep(fault["slow"])
+            edge = re.fullmatch(r"multipart/related; boundary=(\S+)", self.headers["Content-Type"])[1].encode()
+            parts = b.split(b"--" + edge); assert len(parts) == 4 and parts[0] == b"" and parts[3] == b"--\r\n", parts
+            head, b = parts[1][2:-2].split(b"\r\n\r\n", 1); assert b"application/json" in head
+            whole = parts[2][2:-2].split(b"\r\n", 1)[1]; assert len(whole) <= 5_000_000
+            with lock: small[0] += 1
         m = json.loads(b)
         if "modifiedTime" in m and not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", m["modifiedTime"]):
             return self.fail(400, "invalid", f'Invalid format: "{m["modifiedTime"]}"')   # the real one insists on a time zone
         if m["id"] not in made: return self.fail(400, "invalid", "unknown id")
         if m["id"] in files: return self.fail(409, "fileIdInUse")
         if any(p != "root" and p not in files for p in m["parents"]): return self.fail(404, "notFound", "parent")
-        f = dict(id=m["id"], name=m["name"], parents=m["parents"], trashed=False, mimeType=m.get("mimeType", "application/octet-stream"), data=b"")
+        f = dict(id=m["id"], name=m["name"], parents=m["parents"], trashed=False, mimeType=m.get("mimeType", "application/octet-stream"), data=b"", at=time.time())
         if u.path.startswith("/upload"):
             if fault["full"]: return self.fail(403, "storageQuotaExceeded")
+            if whole is not None:
+                f["data"] = b"\xff" + whole[1:] if self.take("corrupt") else whole
+                with lock: files[f["id"]] = f
+                if self.take("lose_reply"): return self.hang_up()
+                return self.out(200, view(f))
             s = uuid.uuid4().hex; sessions[s] = dict(f=f, size=int(self.headers["X-Upload-Content-Length"]), data=bytearray(), done=False)
             return self.out(200, {}, {"Location": f"http://127.0.0.1:{self.server.server_port}/session/{s}"})
         with lock: files[f["id"]] = f
@@ -138,7 +162,7 @@ class H(BaseHTTPRequestHandler):
         f = files.get(u.path.rsplit("/", 1)[1])
         if not f: return self.fail(404, "notFound")
         with lock:
-            if u.path.startswith("/upload"): f["data"] = b
+            if u.path.startswith("/upload"): f["data"] = b; f["at"] = time.time()
             else:
                 m = json.loads(b); f["name"] = m.get("name", f["name"]); f["trashed"] = m.get("trashed", f["trashed"])
                 if "addParents" in q: f["parents"] = [p for p in f["parents"] if p not in q.get("removeParents", "").split(",")] + [q["addParents"]]

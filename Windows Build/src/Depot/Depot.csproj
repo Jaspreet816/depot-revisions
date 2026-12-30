@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Depot</AssemblyName>
+    <RootNamespace>Depot.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('Assets/depot.ico')">Assets/depot.ico</ApplicationIcon>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup><InternalsVisibleTo Include="Depot.Shots" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Depot.Core/Depot.Core.csproj" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <AvaloniaResource Include="Assets/**" />
+  </ItemGroup>
+  <!-- 100 MB of debugging files the app doesn't need. -->
+  <Target Name="NoPdb" AfterTargets="ComputeResolvedFilesToPublishList"><ItemGroup><ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.pdb'" /></ItemGroup></Target>
+</Project>

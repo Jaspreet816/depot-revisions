@@ -13,6 +13,7 @@ enum Ink {
     static let text = Color(0xE8E8E8), dim = Color(0x9C9C9C), line = Color(0x2A2A2A), edge = Color(0x4A4A4A), guide = Color(0x565656)
     static let accent = Color(0xF5B82E), onAccent = Color(0x171304)
 }
+extension Ink { static let moved = Color(0xB9A3F0) }
 extension ChangeKind {
     var title: String { rawValue.capitalized }
     var symbol: String { switch self { case .added: "plus"; case .updated: "pencil"; case .deleted: "minus" } }

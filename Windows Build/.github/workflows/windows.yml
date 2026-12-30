@@ -1,0 +1,32 @@
+name: Windows
+on: [push, workflow_dispatch]
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { part: [engine, screens, app] } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: 10.0.x }
+      - if: matrix.part == 'engine'
+        run: dotnet run --project tests/Depot.Tests -c Release
+      - if: matrix.part == 'screens'
+        shell: bash
+        run: |
+          python -c "import struct,zlib
+          def png(f,c,w=640,h=360):
+              r=b''.join(b'\0'+bytes(v for x in range(w) for v in (c[0]*x//w,c[1]*y//h,c[2])) for y in range(h))
+              k=lambda t,d: struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
+              open(f,'wb').write(b'\x89PNG\r\n\x1a\n'+k(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+k(b'IDAT',zlib.compress(r))+k(b'IEND',b''))
+          png('one.png',(240,120,40)); png('two.png',(40,160,240))"
+          mkdir -p out; (python tests/fake_drive.py > out/port &) ; sleep 3
+          D=http://127.0.0.1:$(tr -d '\r\n ' < out/port); curl -s $D/_fault -d '{"many":true}'
+          dotnet run --project tests/Depot.Shots -c Release -- "$(cygpath -m "$PWD/out")" $D one.png two.png
+      - if: matrix.part == 'app'
+        shell: pwsh
+        run: ./tests/real-app.ps1
+      - if: always() && matrix.part != 'engine'
+        uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.part }}", path: "out/*.*", if-no-files-found: ignore }

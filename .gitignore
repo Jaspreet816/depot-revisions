@@ -10,4 +10,4 @@ client_secret*.json
 
 # Working files, only useful on the original Mac
 design/
-scripts/demo.sh
+scripts/demo*.sh

@@ -42,7 +42,8 @@ public struct Engine: Sendable {
     var meta: URL { store.appendingPathComponent(".depot") }
     var historyFile: URL { meta.appendingPathComponent("history.json") }
 
-    public init(_ project: Project) { self.project = project }
+    let seen: SeenList?
+    public init(_ project: Project, seen: SeenList? = nil) { self.project = project; self.seen = seen }
 
     // MARK: Checks
 
@@ -122,47 +123,62 @@ public struct Engine: Sendable {
         return out
     }
 
-    public func changes(cache: HashCache = HashCache(), away: Set<String> = [], marked: Set<String> = []) throws -> (changes: [Change], manifest: Manifest) {
+    public func changes(cache: HashCache = HashCache(), away: Set<String> = [], marked: Set<String> = []) throws -> Scan {
         try checkFolders()
         let m = try loadManifest()
         let out = try diff(m, cache: cache, away: away, marked: marked)
         // The drive could have been unplugged halfway through the scan.
         try checkFolders()
-        return (out, m)
+        return out
     }
 
-    func diff(_ m: Manifest, cache: HashCache, away: Set<String>, marked: Set<String> = []) throws -> [Change] {
-        let files = try scan()
-        var out: [Change] = []
+    func diff(_ m: Manifest, cache: HashCache, away: Set<String>, marked: Set<String> = []) throws -> Scan {
+        try seen?.start(m, project)
+        let files = try scan(), had = seen?.all() ?? [:], follow = toFollow(m), leaving = Set(follow.values), away = away.union(m.follow(away))
+        var out = Scan(changes: [], manifest: m), same: [String: SeenList.Base] = [:]
         for (path, st) in files {
+            if leaving.contains(path) { continue }
             guard let rec = m.files[path], !rec.deleted else {
-                out.append(Change(path: path, kind: .added, size: st.size, modified: st.date)); continue
+                let c = Change(path: path, kind: .added, size: st.size, modified: st.date, rev: 0)
+                if m.files[path] != nil, had[path] != nil { out.gone.append(c) } else { out.changes.append(c) }
+                continue
             }
-            if marked.contains(path) { out.append(Change(path: path, kind: .deleted, size: st.size, modified: st.date, marked: true)); continue }
-            if rec.size == st.size, rec.mtime == st.mtime { continue }
+            if marked.contains(path) { out.changes.append(Change(path: path, kind: .deleted, size: st.size, modified: st.date, marked: true, rev: rec.rev)); continue }
+            let base = had[path], now = SeenList.Base(hash: rec.hash, size: st.size, mtime: st.mtime)
+            if rec.size == st.size, rec.mtime == st.mtime { same[path] = now; continue }
             var behind = false
-            if rec.size == st.size || rec.older.contains(where: { $0.size == st.size }) {
+            if let base, base.hash != rec.hash, base.size == st.size, base.mtime == st.mtime { behind = true }
+            else if rec.size == st.size || base?.size == st.size || rec.older.contains(where: { $0.size == st.size }) {
                 let h = try cache.hash(path, st) { try Self.hash(source.appendingPathComponent(path)) }
-                if h == rec.hash { continue }
-                behind = rec.older.contains { $0.hash == h }
+                if h == rec.hash { same[path] = now; continue }
+                behind = base.map { $0.hash != rec.hash && $0.hash == h } == true || rec.older.contains { $0.hash == h }
             }
-            out.append(Change(path: path, kind: .updated, size: st.size, modified: st.date, behind: behind))
+            out.changes.append(Change(path: path, kind: .updated, size: st.size, modified: st.date, behind: behind, clash: !behind && seen != nil && base?.hash != rec.hash, rev: rec.rev))
         }
         for (path, rec) in m.files where !rec.deleted && files[path] == nil && !isIgnored(path) && (marked.contains(path) || !away.contains(path)) {
-            out.append(Change(path: path, kind: .deleted, size: rec.size, modified: Date(timeIntervalSince1970: Double(rec.mtime) / 1e9), marked: marked.contains(path), here: false))
+            if let a = follow[path], let st = files[a] { out.moving.append(Change(path: path, kind: .updated, size: st.size, modified: st.date, rev: rec.rev, from: a)); continue }
+            if seen != nil, had[path] == nil, !marked.contains(path) { out.fresh.append(path); continue }
+            out.changes.append(Change(path: path, kind: .deleted, size: rec.size, modified: Date(timeIntervalSince1970: Double(rec.mtime) / 1e9), marked: marked.contains(path), here: false, rev: rec.rev))
         }
+        out.changes = try pairMoves(out.changes, m, had, cache)
         guard Self.isDir(project.source) else { throw DepotError.sourceMissing(project.source) }
-        return out.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        try seen?.change { l in
+            l.merge(same) { $1 }
+            for p in had.keys where files[p] == nil && m.files[p]?.deleted != false { l[p] = nil }
+        }
+        let order = { (a: String, b: String) in a.localizedStandardCompare(b) == .orderedAscending }
+        out.changes.sort { order($0.path, $1.path) }; out.moving.sort { order($0.path, $1.path) }; out.gone.sort { order($0.path, $1.path) }; out.fresh.sort(by: order)
+        return out
     }
 
     // MARK: Copying
 
-    static func hash(_ url: URL) throws -> String {
+    static func hash(_ url: URL, _ tick: (Int64) throws -> Void = { _ in }) throws -> String {
         let f = try FileHandle(forReadingFrom: url); defer { try? f.close() }
         var h = SHA256()
         while try autoreleasepool(invoking: {
             guard let d = try f.read(upToCount: 4 << 20), !d.isEmpty else { return false }
-            h.update(data: d); return true
+            h.update(data: d); try tick(Int64(d.count)); return true
         }) {}
         return h.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -210,7 +226,7 @@ public struct Engine: Sendable {
     // MARK: Submit
 
     /// A delete moves the submitted copy and its older versions to "Deleted". If the file is still on this Mac, it goes to the Trash.
-    public func submit(_ chosen: [Change], note: String, now: Date = Date(), remove: (URL) throws -> Void = Engine.toTrash,
+    public func submit(_ chosen: [Change], note: String, by: String? = nil, now: Date = Date(), remove: (URL) throws -> Void = Engine.toTrash,
                        progress: (SubmitProgress) -> Void = { _ in },
                        isCancelled: () -> Bool = { false }) throws -> SubmitOutcome {
         try checkFolders()
@@ -226,7 +242,7 @@ public struct Engine: Sendable {
         let number = (m.submits.last?.number ?? 0) + 1
         var lastSave = Date()
 
-        func record() -> Submit { Submit(number: number, date: now, note: note, files: files) }
+        func record() -> Submit { Submit(number: number, date: now, note: note, files: files, by: by) }
         func checkpoint() throws {
             guard !files.isEmpty else { return }
             if m.submits.last?.number == number { m.submits.removeLast() }
@@ -246,12 +262,27 @@ public struct Engine: Sendable {
                 if change.kind == .deleted {
                     guard change.marked || !fm.fileExists(atPath: src.path) else { throw DepotError.changedWhileCopying }
                     guard var rec = m.files[change.path], !rec.deleted else { continue }
+                    try Self.checkRev(change, m)
                     if change.marked { purge.append((change.path, src)) }
                     bury += stored(change.path, rec).map { (change.path, $0) }
                     rec.deleted = true; rec.trashed = now
                     m.files[change.path] = rec
+                    try? seen?.forget([change.path])
                     files.append(SubmittedFile(path: change.path, kind: .deleted, rev: rec.rev, size: rec.size))
+                } else if let a = change.from, try isMoved(change, m, { n in
+                    if isCancelled() { throw DepotError.cancelled }
+                    done += n
+                    progress(SubmitProgress(path: change.path, doneBytes: min(done, total), totalBytes: total))
+                }), try moveStored(a, change.path, m.files[a]!.hash) {
+                    if let r = m.files[change.path], r.trashed != nil { purge += stored(change.path, r).map { (change.path, inBin($0)) } }
+                    let rec = m.move(a, change.path, now)
+                    noteMoved(a, change.path, rec.hash)
+                    files.append(SubmittedFile(path: change.path, kind: .updated, rev: rec.rev, size: rec.size, from: a))
+                    done = start + change.size
                 } else {
+                    done = start
+                    if change.from == nil { try Self.checkRev(change, m) }
+                    let kind = change.from == nil ? change.kind : .added   // it turned out to be another file
                     let tmp = incoming.appendingPathComponent(UUID().uuidString)
                     defer { try? fm.removeItem(at: tmp) }   // only ever our own half-finished copy
                     let before = try Self.stat(src.path).0
@@ -281,7 +312,8 @@ public struct Engine: Sendable {
                     rec.rev += 1; rec.size = before.size; rec.mtime = before.mtime
                     rec.hash = digest; rec.date = now; rec.deleted = false
                     m.files[change.path] = rec
-                    files.append(SubmittedFile(path: change.path, kind: change.kind, rev: rec.rev, size: rec.size))
+                    seen?.set(change.path, digest, before)
+                    files.append(SubmittedFile(path: change.path, kind: kind, rev: rec.rev, size: rec.size))
                     done = start + change.size
                 }
                 if Date().timeIntervalSince(lastSave) > 2 { try checkpoint() }
@@ -306,6 +338,25 @@ public struct Engine: Sendable {
             try save(m)
         }
         return SubmitOutcome(submit: files.isEmpty ? nil : record(), failures: failures, cancelled: cancelled)
+    }
+
+    /// Moves the submitted copy along. False when there is none to move.
+    private func moveStored(_ a: String, _ b: String, _ hash: String) throws -> Bool {
+        let x = current.appendingPathComponent(a), y = current.appendingPathComponent(b), fm = FileManager.default
+        guard fm.fileExists(atPath: x.path) else { return try fm.fileExists(atPath: y.path) && Self.hash(y) == hash }   // moved just before a crash
+        try Self.makeParent(y)
+        if fm.fileExists(atPath: y.path), !Self.isSameFile(x.path, y.path) {
+            let spare = Self.free(old.appendingPathComponent(Self.labelled(b, "unrecorded")))
+            try Self.makeParent(spare); try fm.moveItem(at: y, to: spare)
+        }
+        guard rename(x.path, y.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return true
+    }
+
+    /// Someone else may have submitted the same file since the list was made.
+    static func checkRev(_ c: Change, _ m: Manifest) throws {
+        let rec = m.files[c.path], now = rec.map { $0.deleted ? 0 : $0.rev } ?? 0
+        guard c.rev < 0 || c.rev == now else { throw DepotError.newerInDrive(m.lastBy(c.path)) }
     }
 
     /// Every submitted copy of a file, latest first.
@@ -387,21 +438,23 @@ public struct Engine: Sendable {
     // MARK: Restore
 
     public func location(of path: String, rev: Int, in m: Manifest) -> URL? {
-        guard let rec = m.files[path], rec.trashed == nil else { return nil }
+        guard let (path, rev) = m.trace(path, rev), let rec = m.files[path] else { return nil }
         let live = current.appendingPathComponent(path)
         if rec.rev == rev && !rec.deleted && FileManager.default.fileExists(atPath: live.path) { return live }
         return rec.older.last { $0.rev == rev }.map { old.appendingPathComponent($0.archived) }
     }
 
     /// Puts a version back in the project folder. Never replaces a file that is already there.
-    public func restore(_ path: String, rev: Int) throws -> URL {
+    /// `at` is where the file is now, when it was moved but not submitted yet.
+    public func restore(_ path: String, rev: Int, at: String? = nil) throws -> URL {
         try checkFolders()
         let m = try loadManifest()
+        guard let (path, rev) = m.trace(path, rev) else { throw DepotError.versionGone }
         guard let from = location(of: path, rev: rev, in: m), FileManager.default.fileExists(atPath: from.path)
         else { throw DepotError.versionGone }
-        var to = source.appendingPathComponent(path)
+        var to = source.appendingPathComponent(at ?? path)
         if FileManager.default.fileExists(atPath: to.path) {
-            to = Self.free(source.appendingPathComponent(Self.labelled(path, "restored v\(rev)")))
+            to = Self.free(source.appendingPathComponent(Self.labelled(at ?? path, "restored v\(rev)")))
         }
         try Self.makeParent(to)
         let tmp = to.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")

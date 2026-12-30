@@ -32,11 +32,11 @@ final class DriveTests: XCTestCase {
         var r = URLRequest(url: base.appendingPathComponent("_fault")); r.httpMethod = "POST"; r.httpBody = try JSONSerialization.data(withJSONObject: f)
         _ = try await URLSession.shared.data(for: r)
     }
-    struct Tree: Decodable { var live: [String]; var trashed: [String]; var folders: [String] }
+    struct Tree: Decodable { var live: [String]; var trashed: [String]; var folders: [String]; var small: Int }
     func tree() async throws -> Tree { try JSONDecoder().decode(Tree.self, from: try await URLSession.shared.data(from: base.appendingPathComponent("_tree")).0) }
     func live() async throws -> [String] {
         let t = try await tree().live, pre = "Depot/Bob's Shot/"
-        return t.map { $0.hasPrefix(pre) ? String($0.dropFirst(pre.count)) : "OUTSIDE " + $0 }.filter { $0 != "Depot history.json" }
+        return t.map { $0.hasPrefix(pre) ? String($0.dropFirst(pre.count)) : "OUTSIDE " + $0 }.filter { $0 != "Depot history.json" && !$0.hasPrefix("OUTSIDE Depot/Computer ") }
     }
     @nonobjc func write(_ path: String, _ d: Data) throws {
         let u = root.appendingPathComponent("work/" + path)
@@ -191,6 +191,52 @@ final class DriveTests: XCTestCase {
         eq(try await live().count, 120)
         let f = try await tree().folders
         XCTAssertEqual(f.count, Set(f).count, "no folder was made twice")
+    }
+
+    func testSmallFilesGoInOneRequest() async throws {
+        for i in 0..<40 { try write("s\(i % 4)/f\(i)", "c\(i)") }
+        try write("empty", ""); try write("edge", big(256 << 10)); try write("over", big((256 << 10) + 1))
+        try await submitAll()
+        eq(try await live().count, 43); eq(try await tree().small, 42, "only the big one went in pieces"); eq(try await kinds(), [:])
+        try fm.removeItem(at: root.appendingPathComponent("work/edge")); _ = try await engine.restore("edge", rev: 1)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("work/edge")), big(256 << 10))
+    }
+
+    func testManySmallFilesThroughTrouble() async throws {
+        for i in 0..<150 { try write("f\(i)", "c\(i)") }
+        try await fault(["crowd": 10, "err503": 3, "drop": 5, "lose_reply": 6])
+        let r = try await submitAll()
+        XCTAssertEqual(r.submit?.files.count, 150); XCTAssertTrue(api.limited, "noticed that Google asked to slow down")
+        let l = try await live(); XCTAssertEqual(l.count, 150); XCTAssertEqual(Set(l).count, 150); eq(try await kinds(), [:])
+        eq(try await tree().trashed, [])
+    }
+
+    func testCrashWhileSmallFilesFinish() async throws {
+        for i in 0..<150 { try write("f\(i)", "content \(i)") }
+        try await fault(["slow": 0.1])
+        let list = try await engine.changes().changes, n = Counter(), from = root.appendingPathComponent("state"), to = root.appendingPathComponent("crash"), url = base.appendingPathComponent("_fault")
+        // The state folder as it is partway through, as if the power went off then. Nothing after that reaches Drive's history.
+        _ = try? await engine.submit(list, note: "x", progress: { p in
+            guard n.up() == 200 else { return }
+            try? FileManager.default.copyItem(at: from, to: to)
+            var r = URLRequest(url: url); r.httpMethod = "POST"; r.httpBody = Data(#"{"err503": 1000000}"#.utf8); URLSession.shared.dataTask(with: r).resume()
+        })
+        try await fault(["slow": 0, "err503": 0]); open("crash")
+        let had = try await engine.changes().manifest.files.count
+        XCTAssertTrue(had > 0 && had < 150, "\(had) files were remembered")
+        let up = try await live().count; XCTAssertGreaterThan(up, had, "some reached Drive but weren't remembered")
+        try await submitAll("after")
+        let l = try await live(); XCTAssertEqual(l.count, 150); XCTAssertEqual(Set(l).count, 150, "no strays or doubles")
+        eq(try await kinds(), [:]); eq(try await engine.changes().manifest.submits.flatMap(\.files).count, 150)
+        open("crash"); eq(try await kinds(), [:])
+    }
+    final class Counter: @unchecked Sendable { private var n = 0; private let lock = NSLock(); func up() -> Int { lock.withLock { n += 1; return n } } }
+
+    func testManyUpdatesKeepTheRightOldVersions() async throws {
+        for v in 1...4 { for i in 0..<40 { try write("d\(i % 3)/f\(i)", String(repeating: "v\(v)", count: v)) }; try await submitAll() }
+        let l = try await live(); XCTAssertEqual(l.filter { $0.hasPrefix("Current") }.count, 40)
+        XCTAssertEqual(l.filter { $0.hasSuffix("(v2)") }.count, 40); XCTAssertEqual(l.filter { $0.hasSuffix("(v3)") }.count, 40); XCTAssertEqual(l.count, 120)
+        eq(try await tree().trashed.count, 40)
     }
 
     // MARK: Get and keep in Drive only

@@ -1,17 +1,30 @@
+import Combine
 import DepotCore
 import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var account: DriveAccount
+    private let minute = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+    @ObservedObject private var widths = Widths.shared
+    @State private var from = 0.0
+    @State private var total = 1240.0
     var body: some View {
+        let most = max(160, min(460, total * 0.36)), side = min(max(160, widths.side), most)
         HStack(spacing: 0) {
-            sidebar.frame(width: 212).background(Ink.side.ignoresSafeArea())
+            sidebar.frame(width: side).background(Ink.side.ignoresSafeArea())
             Rectangle().fill(Ink.line).frame(width: 1).ignoresSafeArea()
             Group { if let s = app.selected { ProjectView(state: s).id(s.id) } else { welcome } }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .overlay(alignment: .leading) {
+            Grip(start: { from = side }, move: { widths.side = min(most, max(160, from + $0)) }, reset: { widths.side = Widths.side }).padding(.leading, side - 5).ignoresSafeArea()
+        }
+        .background(GeometryReader { g in Color.clear.onAppear { total = g.size.width }.onChange(of: g.size.width) { _, w in total = w } })
         .background(Ink.bg.ignoresSafeArea()).foregroundStyle(Ink.text).font(.system(size: 13))
         .sheet(isPresented: $account.showing) { AccountSheet().tint(Ink.accent).preferredColorScheme(.dark) }
+        .sheet(isPresented: $account.listing) { AccountsSheet().tint(Ink.accent).preferredColorScheme(.dark) }
+        // So what other computers do shows up without pressing anything.
+        .onReceive(minute) { _ in if NSApp.isActive { app.selected?.refresh() } }
         .sheet(item: $app.editing) { ProjectForm(project: $0).tint(Ink.accent).preferredColorScheme(.dark) }
         .alert("Project list problem", isPresented: .constant(app.loadError != nil)) {
             Button("Quit") { NSApp.terminate(nil) }
@@ -66,7 +79,7 @@ struct SidebarRow: View {
                 else if !state.changes.isEmpty { Text("\(state.changes.count)").monospacedDigit().foregroundStyle(Ink.dim).accessibilityLabel("\(state.changes.count) changes") }
             }.padding(.trailing, 8).frame(height: 30).background(on ? Ink.raised : over ? Ink.panel : .clear, in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).onHover { over = $0 }.accessibilityAddTraits(on ? .isSelected : []).help(state.problem ?? state.project.source)
+        .buttonStyle(.plain).onHover { over = $0 }.accessibilityAddTraits(on ? .isSelected : []).help(state.problem ?? "\(state.project.name)\n\(state.project.source)")
         .contextMenu {
             Button("Show in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: state.project.source)) }
             Button("Project Settings…") { app.editing = state.project }.disabled(state.submitting)
@@ -91,6 +104,7 @@ struct ProjectView: View {
         VStack(spacing: 0) {
             header; Rule()
             if let b = state.banner { BannerView(banner: b) { state.banner = nil } }
+            if tab == .changes, !(state.fresh.isEmpty && state.moving.isEmpty), state.scanned, state.problem == nil, !state.looksEmpty, !state.submitting { news }
             Group {
                 if let p = state.problem { problem(p) }
                 else if !state.scanned { ProgressView("Checking files…") }
@@ -107,10 +121,34 @@ struct ProjectView: View {
         .sheet(item: $state.menu) { m in
             Group { switch m { case .submit: SubmitMenu(state: state); case .revert(let on): RevertMenu(state: state, ticked: on) } }.tint(Ink.accent).preferredColorScheme(.dark)
         }
+        .alert(state.taking.count == 1 ? "Take over “\((state.taking[0] as NSString).lastPathComponent)”?" : "Take over \(fileCount(state.taking.count))?", isPresented: Binding(get: { !state.taking.isEmpty }, set: { if !$0 { state.taking = [] } })) {
+            let paths = state.taking
+            Button("Take Over") { state.checkOut(paths, takeOver: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let one = state.taking.count == 1, names = Set(state.taking.compactMap { state.holders[$0]?.name }), who = names.count == 1 ? names.first! : "Another computer"
+            Text("\(who) may still be working on \(one ? "it" : "them"). After this, only this Mac can submit the \(one ? "file" : "files"). Any edits on \(names.count == 1 ? who : "the other computer") stay there, but can’t be submitted until you’re done.")
+        }
         .confirmationDialog("Remove \(fileCount(state.removing.count)) from your workspace?", isPresented: Binding(get: { !state.removing.isEmpty }, set: { if !$0 { state.removing = [] } })) {
             let paths = state.removing
             Button("Remove from This Mac") { state.keepOnlyStored(paths) }
         } message: { Text("The files stay in \(state.store). Depot checks each copy there first, then moves your Mac’s copy to the Trash.") }
+    }
+    /// Files that arrived from another computer. They are never part of a submit.
+    var news: some View {
+        let new = state.fresh, moved = state.moving.map(\.path), all = new + moved, by = state.source(of: all), at = "in \(state.store)"
+        let text = new.isEmpty ? "\(by ?? "Another computer") moved \(fileCount(moved.count)) \(at)"
+            : (new.count == 1 ? "1 new file" : "\(new.count) new files") + (moved.isEmpty ? "" : " and \(moved.count) moved") + " \(at)" + (by.map { " from \($0)" } ?? "")
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.accent)
+                Text(text).fontWeight(.medium)
+                Spacer(minLength: 8)
+                Button("Show in Files") { picked = all.first; tab = .files }.buttonStyle(FlatButton())
+                Button("Get Latest") { state.get(all) }.buttonStyle(FlatButton())
+            }.padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 8)
+            Rule()
+        }
     }
     var header: some View {
         HStack(spacing: 4) {
@@ -144,7 +182,7 @@ struct ProjectView: View {
         }
     }
     var empty: some View {
-        let rows = state.changeRows.filter { $0.state == .missing }, paths = rows.map(\.path)
+        let rows = state.allRows.filter { $0.state == .missing || $0.state == .new }, paths = rows.map(\.path)
         return VStack(spacing: 8) {
             Text(rows.count == 1 ? "This project’s file isn’t on your Mac" : "None of this project’s \(rows.count) files are on your Mac").font(.system(size: 17, weight: .semibold))
             Text("They’re safe in \(state.store), \(bytes(rows.reduce(0) { $0 + $1.size })) in total. What would you like to do?").foregroundStyle(Ink.dim)
@@ -199,16 +237,47 @@ struct BannerView: View {
 
 struct FileRow: Identifiable, Equatable {
     /// missing: gone from the Mac but not marked. behind: an earlier version than the one in Drive. away: removed from the workspace.
-    enum State: Int { case added, updated, behind, marked, missing, away, same }
+    /// new: from another computer, never on this Mac. gone: deleted by another computer. clash: edited here and on another computer.
+    /// moved: in another place than at the last submit. moving: another computer moved it, and it still has to move here.
+    enum State: Int { case new, moving, gone, added, updated, moved, clash, behind, marked, missing, away, same }
     var path: String, size: Int64, date: Date?, state: State, here: Bool
+    /// Who has it checked out.
+    var holder: Holder?
+    /// The old path of a moved file.
+    var from: String?
     var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
     var folder: String { (path as NSString).deletingLastPathComponent }
-    var submitted: Bool { state != .added }
-    var canGet: Bool { state == .behind || state == .missing || state == .away }
-    var canRevert: Bool { state == .updated || state == .behind || state == .missing || state == .marked }
-    var canRemove: Bool { state == .same || state == .missing }
-    var canMark: Bool { submitted && state != .marked && state != .missing }
+    var submitted: Bool { state != .added && state != .gone }
+    /// The path it had at the last submit, which its history and check out belong to.
+    var known: String { state == .moved ? from ?? path : path }
+    /// Where the file is on this Mac.
+    var local: String { state == .moving ? from ?? path : path }
+    var renamed: Bool { from.map { ($0 as NSString).deletingLastPathComponent == folder } ?? false }
+    /// "from act_1", or "was notes.txt". The whole old folder when `long`.
+    func trail(_ root: String, long: Bool = false) -> String? { from.map { Depot.trail($0, renamed, root, long) } }
+    var isTaken: Bool { holder?.mine == false }
+    var isChange: Bool { ![.new, .moving, .gone, .away, .same].contains(state) }
+    var canCheckOut: Bool { holder == nil && submitted && state != .new && state != .moving }
+    var canGet: Bool { state == .behind || state == .missing || state == .away || state == .new || state == .moving }
+    var canRevert: Bool { state == .updated || state == .clash || state == .behind || state == .missing || state == .marked || state == .moved }
+    var canRemove: Bool { state == .same || state == .missing || state == .new }
+    var canMark: Bool { submitted && state != .marked && ![.missing, .new, .moved, .moving].contains(state) && !isTaken }
+}
+
+func trail(_ old: String, _ renamed: Bool, _ root: String, _ long: Bool = false) -> String {
+    let dir = (old as NSString).deletingLastPathComponent
+    return renamed ? "was " + (old as NSString).lastPathComponent : "from " + (dir.isEmpty ? root : long ? dir : (dir as NSString).lastPathComponent)
+}
+/// The old place, after a moved file's name. It gives way first when there is little room.
+struct Trail: View {
+    var text: String?, full: String?
+    var body: some View {
+        if let text {
+            let t = Text(text).font(.system(size: 11)).foregroundStyle(Ink.dim).lineLimit(1).truncationMode(.tail).padding(.leading, 8)
+            ViewThatFits(in: .horizontal) { t; t.frame(minWidth: 44, idealWidth: 44); Color.clear.frame(width: 0, height: 1) }.help(full ?? text)
+        }
+    }
 }
 
 /// The lines that join a folder to what is inside it.
@@ -249,10 +318,19 @@ struct FileTable: View {
     @Binding var picked: String?
     var locked: Bool
     var ticks = true
+    /// The submit menu: files another computer has can’t be ticked, and there is no column for them.
+    var sending = false
     @State private var sort = Sort.name
     @State private var up = true
+    @ObservedObject private var widths = Widths.shared
+    /// The room for a row, without the scroll bar.
+    @State private var room = 700.0
+    @State private var from: [Double] = []
     /// In a narrow window names matter more than dates, which the side panel shows too.
-    @State private var roomy = true
+    var fitted: [Double] { Columns.fit(widths.columns, total: max(0, room - (ticks ? 60 : 30)), lock: project.project.isDrive && !sending) }
+    func width(_ k: Columns.Kind) -> CGFloat { fitted[k.rawValue + 1] }
+    var roomy: Bool { width(.date) > 0 }
+    var lockColumn: Bool { width(.lock) > 0 }
     @State private var shut: Set<String> = []
     @FocusState private var focused: Bool
 
@@ -269,9 +347,13 @@ struct FileTable: View {
         let tree = fileTree(rows, root: project.project.name, shut: shut, path: \.path, before: before), order = tree.compactMap { if case .file(let f) = $0.kind { f } else { nil } }
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                tick("Tick every file shown", rows.map(\.path))
-                head("Name", .name, nil); if roomy { head("Modified", .date, 108) }; head("Size", .size, 70, .trailing); head("Status", .status, 134).padding(.leading, 24)
-            }.padding(.horizontal, 15).frame(height: 28).background(Ink.panel)
+                tick("Tick every file shown", rows)
+                head("Name", .name, nil)
+                if roomy { cell(.date, true) { head("Modified", .date, nil) } }
+                cell(.size, true) { head("Size", .size, nil, .trailing) }
+                if lockColumn { cell(.lock, true) { Text("Checked out").lineLimit(1).font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.dim).frame(maxWidth: .infinity, alignment: .leading) } }
+                cell(.status, true) { head("Status", .status, nil) }
+            }.padding(.horizontal, 15).frame(width: room, height: 28).frame(maxWidth: .infinity, alignment: .leading).background(Ink.panel).clipped()
             Rule()
             ScrollViewReader { proxy in
                 ScrollView {
@@ -282,28 +364,38 @@ struct FileTable: View {
                             case .file(let f): row(f, t.guides)
                             }
                         }
-                    }.padding(.bottom, 12)
+                    }.padding(.bottom, 12).background(GeometryReader { g in Color.clear.onAppear { room = g.size.width }.onChange(of: g.size.width) { _, w in room = w } })
                 }
                 .focusable().focusEffectDisabled().focused($focused)
                 .onKeyPress(.downArrow) { move(1, order, proxy) }.onKeyPress(.upArrow) { move(-1, order, proxy) }
-                .onKeyPress(.space) { if let picked, !locked, ticks { ticked.formSymmetricDifference([picked]) }; return .handled }
+                .onKeyPress(.space) { if let picked, !locked, ticks, order.contains(where: { $0.path == picked && canTick($0) }) { ticked.formSymmetricDifference([picked]) }; return .handled }
             }
-        }.background(GeometryReader { g in Color.clear.onAppear { roomy = g.size.width >= 640 }.onChange(of: g.size.width) { _, w in roomy = w >= 640 } })
+        }
     }
+    /// One cell. In the header it carries the line to drag, on its left edge.
+    func cell<C: View>(_ k: Columns.Kind, _ header: Bool = false, @ViewBuilder _ content: () -> C) -> some View {
+        content().padding(.leading, 12).padding(.trailing, k == .size ? 6 : 0).frame(width: width(k), alignment: k == .size ? .trailing : .leading)
+            .overlay(alignment: .leading) {
+                if header { Grip(start: { from = fitted }, move: { keep(Columns.drag(from, k, by: $0)) }, reset: { widths.columns = Columns.normal }, height: 14).offset(x: -5) }
+            }
+    }
+    func keep(_ w: [Double]) { for i in widths.columns.indices where w[i + 1] > 0 { widths.columns[i] = w[i + 1] } }
     func move(_ d: Int, _ order: [FileRow], _ proxy: ScrollViewProxy) -> KeyPress.Result {
         let i = order.firstIndex { $0.path == picked }.map { $0 + d } ?? 0
         if order.indices.contains(i) { picked = order[i].path; proxy.scrollTo(order[i].path) }
         return .handled
     }
-    func tick(_ label: String, _ paths: [String]) -> some View {
+    func canTick(_ r: FileRow) -> Bool { !sending || !r.isTaken }
+    func tick(_ label: String, _ rows: [FileRow]) -> some View {
+        let paths = rows.filter(canTick).map(\.path)
         let n = paths.filter(ticked.contains).count
         return Group { if ticks { Toggle(label, isOn: Binding(get: { n == paths.count && n > 0 }, set: { _ in if n == paths.count { ticked.subtract(paths) } else { ticked.formUnion(paths) } }))
-            .toggleStyle(Tick(mixed: n > 0 && n < paths.count)).disabled(locked).help(label).padding(.trailing, 5) } }
+            .toggleStyle(Tick(mixed: n > 0 && n < paths.count)).disabled(locked || paths.isEmpty).opacity(paths.isEmpty ? 0.4 : 1).help(label).padding(.trailing, 5) } }
     }
     func head(_ title: String, _ s: Sort, _ width: CGFloat?, _ a: Alignment = .leading) -> some View {
         Button { if sort == s { up.toggle() } else { sort = s; up = s == .name || s == .status } } label: {
             HStack(spacing: 4) {
-                Text(title)
+                Text(title).lineLimit(1)
                 if sort == s { Image(systemName: up ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .bold)) }
             }.font(.system(size: 11, weight: .medium)).foregroundStyle(sort == s ? Ink.text : Ink.dim)
                 .frame(width: width, alignment: a).frame(maxWidth: width == nil ? .infinity : nil, maxHeight: .infinity, alignment: a).contentShape(Rectangle())
@@ -311,28 +403,36 @@ struct FileTable: View {
     }
     func folder(_ id: String, _ name: String, _ files: [FileRow], _ open: Bool, _ guides: [TreeGuide]) -> some View {
         HStack(spacing: 0) {
-            tick("Tick everything in this folder", files.map(\.path))
+            tick("Tick everything in this folder", files)
             Guides(guides: guides)
             FolderLabel(name: name, count: files.count, open: open) { if open { shut.insert(id) } else { shut.remove(id) } }
+            if lockColumn, files.count > 1, let h = files[0].holder, files.allSatisfy({ $0.holder?.name == h.name && $0.holder?.mine == h.mine }) {
+                cell(.lock) { LockMark(holder: h) }; Color.clear.frame(width: width(.status), height: 1)
+            }
         }.padding(.horizontal, 15)
         .contextMenu { WorkspaceMenu(state: project, rows: id == "/" ? project.allRows : project.allRows.filter { $0.path.hasPrefix(id) }, count: true).disabled(locked) }
     }
     func row(_ r: FileRow, _ guides: [TreeGuide]) -> some View {
-        let here = r.here, url = project.url(r.path)
+        let here = r.here, url = project.url(r.local)
         return HStack(spacing: 0) {
-            tick("Include \(r.name)", [r.path])
+            tick("Include \(r.name)", [r])
             Guides(guides: guides)
             Button { picked = r.path; focused = true } label: {
                 HStack(spacing: 0) {
-                    Preview(name: r.name, file: here ? url : nil, saved: project.picture(r.path), size: CGSize(width: 32, height: 20), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)")
+                    Preview(name: r.name, file: here ? url : nil, saved: project.picture(r.known), size: CGSize(width: 32, height: 20), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)")
                         .opacity(here ? 1 : 0.5).padding(.trailing, 10)
-                    Text(r.name).lineLimit(1).truncationMode(.middle).strikethrough(r.state == .marked || r.state == .missing).foregroundStyle(here ? Ink.text : Ink.dim)
-                    Spacer(minLength: 12)
-                    if roomy { Text(r.date.map(day) ?? "").foregroundStyle(Ink.dim).frame(width: 108, alignment: .leading) }
-                    Text(bytes(r.size)).monospacedDigit().foregroundStyle(Ink.dim).frame(width: 70, alignment: .trailing)
-                    StatusMark(state: r.state, store: project.store, quiet: true).frame(width: 134, alignment: .leading).padding(.leading, 24)
+                    Text(r.name).lineLimit(1).truncationMode(.middle).strikethrough(r.state == .marked || r.state == .missing).foregroundStyle(here && canTick(r) ? Ink.text : Ink.dim).layoutPriority(1)
+                    Trail(text: r.trail(project.project.name, long: sending), full: r.from)
+                    if !lockColumn, !sending, let h = r.holder { LockMark(holder: h, short: true).padding(.leading, 6) }
+                    Spacer(minLength: 0)
+                    if roomy { cell(.date) { Text(r.date.map(day) ?? "").lineLimit(1).foregroundStyle(Ink.dim) } }
+                    cell(.size) { Text(bytes(r.size)).lineLimit(1).monospacedDigit().foregroundStyle(Ink.dim) }
+                    if lockColumn { cell(.lock) { ZStack(alignment: .leading) { Color.clear; if let h = r.holder { LockMark(holder: h) } } } }
+                    cell(.status) {
+                        if canTick(r) { StatusMark(state: r.state, store: project.store, quiet: true, renamed: r.renamed) } else { Text("\(r.holder?.name ?? "") has it").lineLimit(1).foregroundStyle(Ink.accent).padding(.leading, 19) }
+                    }
                 }.font(.system(size: 12.5)).frame(height: 30).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).help(r.path)
         }
         .padding(.horizontal, 15).background(picked == r.path ? Ink.raised : .clear)
         .contextMenu {
@@ -346,17 +446,33 @@ struct FileTable: View {
     }
 }
 
+/// Grey-white for this Mac, amber for another computer.
+struct LockMark: View {
+    var holder: Holder, short = false
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "lock").font(.system(size: 10, weight: .medium)).frame(width: 11)
+            if !short { Text(holder.name).lineLimit(1).truncationMode(.tail) }
+        }.font(.system(size: 12.5)).foregroundStyle(holder.mine ? Ink.text : Ink.accent).help("Checked out by \(holder.mine ? "you" : holder.name)").accessibilityLabel("Checked out by \(holder.mine ? "you" : holder.name)")
+    }
+}
+
 struct StatusMark: View {
     var state: FileRow.State, store = "Drive"
     /// In the list, files with nothing to do only get a tick.
-    var quiet = false
+    var quiet = false, renamed = false
     static let red = ChangeKind.deleted.color
-    init(state: FileRow.State, store: String = "Drive", quiet: Bool = false) { self.state = state; self.store = store; self.quiet = quiet }
+    init(state: FileRow.State, store: String = "Drive", quiet: Bool = false, renamed: Bool = false) { self.state = state; self.store = store; self.quiet = quiet; self.renamed = renamed }
     var body: some View {
         switch state {
         case .added: mark(.added)
         case .updated: mark(.updated)
+        case .moved: mark("arrow.right", renamed ? "Renamed" : "Moved", Ink.moved)
+        case .moving: mark("arrow.right", (renamed ? "Renamed" : "Moved") + " in \(store == "Drive" ? "Drive" : "store")", Ink.moved)
         case .behind: mark("arrow.down", "Older version", Ink.accent)
+        case .new: mark("arrow.down", "New in \(store == "Drive" ? "Drive" : "store")", Ink.accent)
+        case .gone: mark("minus", "Deleted in \(store == "Drive" ? "Drive" : "store")", Self.red)
+        case .clash: mark("exclamationmark", "Edited on both", Ink.accent)
         case .missing, .marked: mark("trash", "Marked for delete", Self.red)
         case .same: if quiet { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).frame(width: 13).foregroundStyle(Ink.dim).help("Submitted, up to date").accessibilityLabel("Submitted, up to date") } else { mark("checkmark", "Up to date", Ink.dim) }
         case .away: mark(store == "Drive" ? "cloud" : "archivebox", "In \(store == "Drive" ? "Drive" : "store") only", Ink.dim)
@@ -364,7 +480,7 @@ struct StatusMark: View {
     }
     func mark(_ k: ChangeKind) -> some View { mark(k.symbol, k.title, k.color) }
     func mark(_ s: String, _ t: String, _ c: Color) -> some View {
-        HStack(spacing: 6) { Image(systemName: s).font(.system(size: 9, weight: .bold)).frame(width: 13); Text(t) }.foregroundStyle(c)
+        HStack(spacing: 6) { Image(systemName: s).font(.system(size: 9, weight: .bold)).frame(width: 13); Text(t).lineLimit(1) }.foregroundStyle(c)
     }
 }
 
@@ -380,6 +496,13 @@ struct WorkspaceMenu: View {
         Button(get.isEmpty && rows.contains(where: \.submitted) ? "Up to Date" : count && !get.isEmpty ? "Get Latest of \(fileCount(get.count))" : "Get Latest") { state.get(get.map(\.path)) }.disabled(get.isEmpty)
         Button(title("Revert", back, "…")) { state.menu = .revert(Set(back.map(\.path))) }.disabled(back.isEmpty)
         Button(title("Mark", del, " for Delete")) { state.mark(del.map(\.path)) }.disabled(del.isEmpty)
+        if state.project.isDrive {
+            let free = rows.filter(\.canCheckOut), own = rows.filter { $0.holder?.mine == true }, taken = rows.filter(\.isTaken)
+            Divider()
+            if own.isEmpty || !free.isEmpty { Button(title("Check Out", free)) { state.checkOut(free.map(\.known)) }.disabled(free.isEmpty || state.checking) }
+            if !own.isEmpty { Button(count ? "Undo Check Out of \(fileCount(own.count))" : "Undo Check Out") { state.undoCheckOut(own.map(\.known)) }.disabled(state.checking) }
+            if !taken.isEmpty { Button(title("Take Over", taken, "…")) { state.taking = taken.map(\.known) }.disabled(state.checking) }
+        }
         Divider()
         Button(title("Remove", drop, " from Workspace")) { state.removeFromWorkspace(drop) }.disabled(drop.isEmpty)
     }
@@ -387,14 +510,24 @@ struct WorkspaceMenu: View {
 struct WorkspaceButtons: View {
     @ObservedObject var state: ProjectState
     var rows: [FileRow]
+    /// What Submit is about: the ticked files, or every change when nothing is ticked.
+    var sending: [FileRow], some: Bool
+    @EnvironmentObject var account: DriveAccount
     var body: some View {
+        let free = rows.filter(\.canCheckOut), own = rows.filter { $0.holder?.mine == true }, send = sending.filter { $0.isChange && !$0.isTaken }
         let get = rows.filter(\.canGet), back = rows.filter(\.canRevert), del = rows.filter(\.canMark)
         let current = get.isEmpty && !rows.isEmpty && rows.allSatisfy { $0.here && $0.submitted }
         HStack(spacing: 8) {
             Button { state.get(get.map(\.path)) } label: { if current { Label("Up to Date", systemImage: "checkmark") } else { Text("Get Latest") } }
-                .buttonStyle(FlatButton(main: !get.isEmpty)).disabled(get.isEmpty).help(current ? "Your Mac already has the latest version" : "Download the latest version from \(state.store)")
+                .buttonStyle(FlatButton()).disabled(get.isEmpty).help(current ? "Your Mac already has the latest version" : "Download the latest version from \(state.store)")
+            if state.project.isDrive {
+                if free.isEmpty && !own.isEmpty { Button("Undo Check Out") { state.undoCheckOut(own.map(\.known)) }.buttonStyle(FlatButton()).disabled(state.checking).help("Let other computers submit these files again") }
+                else { Button("Check Out") { state.checkOut(free.map(\.known)) }.buttonStyle(FlatButton()).disabled(free.isEmpty || state.checking).help("Keep other computers from submitting these files while you work") }
+            }
             Button("Revert…") { state.menu = .revert(Set(back.map(\.path))) }.buttonStyle(FlatButton()).disabled(back.isEmpty).help("Undo your changes and go back to the last submitted version")
             Button("Mark for Delete") { state.mark(del.map(\.path)) }.buttonStyle(FlatButton()).disabled(del.isEmpty).help("Delete from this Mac and \(state.store) when you submit")
+            if state.project.isDrive && account.status != .connected { Button(account.status == .expired ? "Sign In Again" : "Connect Google Drive") { account.showing = true }.buttonStyle(FlatButton(main: true)) }
+            else { Button("Submit…") { state.openSubmit(some ? send.map(\.path) : []) }.buttonStyle(FlatButton(main: true)).disabled(send.isEmpty).keyboardShortcut(.return, modifiers: .command).help(some ? "Submit the ticked files (⌘↩)" : "Choose files to submit (⌘↩)") }
         }.disabled(state.submitting)
     }
 }
@@ -404,7 +537,8 @@ struct WorkspaceButtons: View {
 /// "2 updated, 1 deleted"
 func tally(_ rows: [FileRow]) -> String {
     let n = { (s: [FileRow.State]) in rows.filter { s.contains($0.state) }.count }
-    return [(n([.added]), "added"), (n([.updated, .behind]), "updated"), (n([.missing, .marked]), "deleted")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
+    let moved = rows.filter { $0.state == .moved }, renamed = moved.filter(\.renamed).count
+    return [(n([.added]), "added"), (n([.updated, .behind, .clash]), "updated"), (moved.count - renamed, "moved"), (renamed, "renamed"), (n([.missing, .marked]), "deleted")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
 }
 
 struct SubmitMenu: View {
@@ -412,27 +546,32 @@ struct SubmitMenu: View {
     @Environment(\.dismiss) private var dismiss
     @State private var picked: String?
     var body: some View {
-        let rows = state.changeRows, all = Set(rows.map(\.path)), on = rows.filter { !state.excluded.contains($0.path) }
+        let rows = state.changeRows, all = Set(rows.map(\.path)), on = rows.filter { !state.excluded.contains($0.path) && !$0.isTaken }
+        let up = on.filter { ![.missing, .marked, .moved].contains($0.state) }.reduce(Int64(0)) { $0 + $1.size }
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Submit to \(state.store)").font(.system(size: 16, weight: .semibold))
                 TextField("What did you change?", text: $state.note, axis: .vertical).textFieldStyle(.plain).lineLimit(2...4)
                     .padding(.horizontal, 10).padding(.vertical, 8).background(Ink.field, in: RoundedRectangle(cornerRadius: 5))
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.edge)).accessibilityLabel("Note for this submit")
+                if state.project.isDrive { HStack(spacing: 3) {
+                    Toggle("Keep my files checked out after submitting", isOn: $state.keepOut).toggleStyle(Tick()).padding(.leading, -5)
+                    Text("Keep my files checked out after submitting").onTapGesture { state.keepOut.toggle() }.accessibilityHidden(true)
+                }.padding(.bottom, -6) }
             }.padding(20)
             Rule()
-            FileTable(rows: rows, project: state, ticked: Binding(get: { all.subtracting(state.excluded) }, set: { state.excluded = all.subtracting($0) }), picked: $picked, locked: false)
+            FileTable(rows: rows, project: state, ticked: Binding(get: { all.subtracting(state.excluded) }, set: { state.excluded = all.subtracting($0) }), picked: $picked, locked: false, sending: true)
             Rule()
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(on.isEmpty ? "Nothing ticked" : tally(on) + ", " + bytes(on.filter { $0.state != .missing && $0.state != .marked }.reduce(0) { $0 + $1.size }))
-                    Text(on.contains { $0.state == .missing || $0.state == .marked } ? "You can bring deleted files back for 30 days. After that, all their versions are gone." : "Files you untick stay in Changes.").font(.system(size: 11)).foregroundStyle(Ink.dim)
+                    Text(on.isEmpty ? "Nothing ticked" : tally(on) + (up > 0 || !on.contains { $0.state == .moved } ? ", \(bytes(up))" : "") + (up > 0 && on.contains { $0.state == .moved } ? " to \(state.project.isDrive ? "upload" : "copy")" : ""))
+                    Text(rows.contains(where: \.isTaken) ? "Files another computer has checked out can’t be ticked. They stay in Changes." : on.contains { $0.state == .clash } ? "Files edited on both: yours becomes the latest, and the other one is kept as an older version." : on.contains { $0.state == .missing || $0.state == .marked } ? "You can bring deleted files back for 30 days. After that, all their versions are gone." : on.contains { $0.state == .moved } ? "Moved and renamed files keep their versions and aren’t \(state.project.isDrive ? "uploaded" : "copied") again." : "Files you untick stay in Changes.").font(.system(size: 11)).foregroundStyle(Ink.dim)
                 }
                 Spacer(minLength: 8)
                 Button("Cancel") { dismiss() }.buttonStyle(FlatButton()).keyboardShortcut(.cancelAction)
                 Button(on.isEmpty ? "Submit" : "Submit \(fileCount(on.count))") { dismiss(); state.submit() }.buttonStyle(FlatButton(main: true)).keyboardShortcut(.return, modifiers: .command).disabled(on.isEmpty)
             }.padding(.horizontal, 20).padding(.vertical, 14)
-        }.frame(width: 780, height: 690).background(Ink.bg).foregroundStyle(Ink.text).font(.system(size: 13))
+        }.frame(width: 780, height: 690).background(Ink.bg).foregroundStyle(Ink.text).font(.system(size: 13)).onDisappear { state.submitClosed() }
     }
 }
 
@@ -444,7 +583,7 @@ struct RevertMenu: View {
     @State private var confirming = false
     var body: some View {
         let rows = state.changeRows.filter(\.canRevert), on = rows.filter { ticked.contains($0.path) }
-        let edits = on.filter { $0.state == .updated }.count, added = state.changeRows.count - rows.count
+        let edits = on.filter { $0.state == .updated || $0.state == .clash }.count, added = state.changeRows.count - rows.count
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Revert").font(.system(size: 16, weight: .semibold))
@@ -466,7 +605,8 @@ struct RevertMenu: View {
         .confirmationDialog(on.count == 1 ? "Revert “\(on[0].name)”?" : "Revert \(fileCount(on.count))?", isPresented: $confirming) {
             Button("Revert", role: .destructive) { dismiss(); state.revert(on.map(\.path)) }
         } message: {
-            Text((edits > 0 ? "Your edits since the last submit will be replaced by the version in \(state.store). The edited \(edits == 1 ? "file goes" : "files go") to the Trash. Close \(edits == 1 ? "it" : "them") in other apps first." : "The version in \(state.store) will be put back on your Mac."))
+            let moves = on.filter { $0.state == .moved }.count
+            Text(moves == on.count ? "\(moves == 1 ? "It goes back to the folder and name it" : "They go back to the folders and names they") had at the last submit. The \(moves == 1 ? "file itself doesn’t" : "files themselves don’t") change." : (edits > 0 ? "Your edits since the last submit will be replaced by the version in \(state.store). The edited \(edits == 1 ? "file goes" : "files go") to the Trash. Close \(edits == 1 ? "it" : "them") in other apps first." : "The version in \(state.store) will be put back on your Mac.") + (moves > 0 ? " Moved files go back to where they were." : ""))
         }
     }
 }
@@ -478,18 +618,19 @@ struct Inspector: View {
     var row: FileRow?
     /// Shows the workspace actions when the screen has none of its own for this file.
     var actions = false
+    var width = Widths.pane
     var body: some View {
         HStack(spacing: 0) {
             Rectangle().fill(Ink.line).frame(width: 1)
             Group {
                 ScrollView { if let row { details(row) } else { summary } }.scrollIndicators(.never)
-            }.frame(width: 300).frame(maxHeight: .infinity, alignment: .top).background(Ink.panel)
+            }.frame(width: width - 1).frame(maxHeight: .infinity, alignment: .top).background(Ink.panel)
         }
     }
     /// What the project looks like as a whole, until a file is picked.
     var summary: some View {
         let rows = state.allRows, sum = { (r: [FileRow]) in r.reduce(Int64(0)) { $0 + $1.size } }
-        let mac = sum(rows.filter(\.here)), away = rows.filter { $0.state == .away }, total = max(sum(rows), 1)
+        let mac = sum(rows.filter(\.here)), away = rows.filter { $0.state == .away || $0.state == .new }, total = max(sum(rows), 1)
         let older = state.manifest.files.values.filter { $0.trashed == nil }.flatMap(\.older).reduce(Int64(0)) { $0 + $1.size }
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
@@ -549,56 +690,96 @@ struct Inspector: View {
     func compare(_ r: FileRow, _ old: URL, _ rev: Int) -> some View {
         VStack(spacing: 0) {
             caption("In \(state.store), v\(rev)")
-            Preview(name: r.name, file: nil, saved: old, size: CGSize(width: 300, height: 169)).id(old)
+            Preview(name: r.name, file: nil, saved: old, size: CGSize(width: width - 1, height: width * 9 / 16)).id(old)
             caption(r.state == .behind ? "On this Mac, older" : "On this Mac, not submitted")
-            Preview(name: r.name, file: state.url(r.path), saved: nil, size: CGSize(width: 300, height: 169), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)").id(r.path)
+            Preview(name: r.name, file: state.url(r.path), saved: nil, size: CGSize(width: width - 1, height: width * 9 / 16), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)").id(r.path)
         }
     }
     func caption(_ t: String) -> some View {
         Text(t).font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.dim).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading).frame(height: 26)
     }
     func details(_ r: FileRow) -> some View {
-        let rec = state.manifest.files[r.path], here = r.here
-        let old = state.picture(r.path).flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let rec = state.manifest.files[r.known], here = r.here
+        let old = state.picture(r.known).flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         return VStack(alignment: .leading, spacing: 0) {
-            if let old, let rec, r.state == .updated || r.state == .behind { compare(r, old, rec.rev) }
-            else { Preview(name: r.name, file: here ? state.url(r.path) : nil, saved: state.picture(r.path), size: CGSize(width: 300, height: 190), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)").id(r.path) }
+            if let old, let rec, [.updated, .behind, .clash].contains(r.state) { compare(r, old, rec.rev) }
+            else { Preview(name: r.name, file: here ? state.url(r.local) : nil, saved: state.picture(r.known), size: CGSize(width: width - 1, height: width * 19 / 30), stamp: "\(r.size)\(r.date?.timeIntervalSince1970 ?? 0)").id(r.path) }
             Rule()
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(r.name).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    StatusMark(state: r.state, store: state.store)
+                    StatusMark(state: r.state, store: state.store, renamed: r.renamed)
                 }
                 VStack(spacing: 6) {
-                    fact("Folder", r.folder.isEmpty ? state.project.name : r.folder)
+                    if let a = r.from {
+                        let dir = (a as NSString).deletingLastPathComponent
+                        fact(r.renamed ? "Was" : "Was in", r.renamed ? (a as NSString).lastPathComponent : dir.isEmpty ? state.project.name : dir, dim: true)
+                    }
+                    fact(r.from != nil && !r.renamed ? "Now in" : "Folder", r.folder.isEmpty ? state.project.name : r.folder)
                     fact("Size", bytes(r.size))
                     if let d = r.date { fact("Modified", d.formatted(date: .abbreviated, time: .shortened)) }
                 }
+                switch r.state {
+                case .new:
+                    Text("\(by(r)) submitted this file. It hasn’t been on this Mac yet.").lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    Button("Get Latest") { state.get([r.path]) }.buttonStyle(FlatButton(main: true, wide: true)).disabled(state.submitting)
+                case .moving:
+                    Text("\(by(r)) \(r.renamed ? "renamed" : "moved") this file. Get Latest \(r.renamed ? "gives your copy the same name" : "moves your copy to the same place").").lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    Button("Get Latest") { state.get([r.path]) }.buttonStyle(FlatButton(main: true, wide: true)).disabled(state.submitting)
+                case .moved:
+                    Text("Same file, new \(r.renamed ? "name" : "folder"). Submit \(r.renamed ? "renames" : "moves") it in \(state.store) too, with all its versions. Nothing is \(state.project.isDrive ? "uploaded" : "copied") again.").lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                case .gone:
+                    Text("\(by(r)) deleted this file. Your copy is still on this Mac.").lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 8) {
+                        Button("Move to Trash") { state.trashGone([r.path]) }.buttonStyle(FlatButton(wide: true))
+                        Button("Keep and Add Again") { state.keepGone([r.path]) }.buttonStyle(FlatButton(wide: true))
+                    }.disabled(state.submitting)
+                case .clash:
+                    Text("\(by(r)) submitted a newer version while this file was being edited here. Submit yours to make it the latest, or revert to use theirs. Theirs is kept as an older version.").lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                default: EmptyView()
+                }
                 if actions && r.canRevert { Button("Revert…") { state.menu = .revert([r.path]) }.buttonStyle(FlatButton(wide: true)).disabled(state.submitting) }
             }.padding(16)
-            if let rec {
+            if state.project.isDrive && r.submitted && r.state != .moving { Rule(); lock(r) }
+            if let rec, rec.trashed == nil, !rec.deleted || !rec.older.isEmpty {
                 Rule()
                 Text("Versions").font(.system(size: 12, weight: .semibold)).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 4)
-                if !rec.deleted { version(r.path, rec.rev, rec.date, rec.size, latest: true, here: r.state == .same) }
-                ForEach(rec.older.reversed(), id: \.rev) { version(r.path, $0.rev, $0.date, $0.size, latest: false, here: false) }
+                if !rec.deleted { version(r, rec.rev, rec.date, rec.size, latest: true, here: r.state == .same || r.state == .moved || r.state == .moving) }
+                ForEach(rec.older.reversed(), id: \.rev) { version(r, $0.rev, $0.date, $0.size, latest: false, here: false) }
                 Spacer().frame(height: 16)
             }
         }
     }
-    func fact(_ a: String, _ b: String) -> some View {
+    func by(_ r: FileRow) -> String { state.manifest.lastBy(r.path) ?? "Another computer" }
+    @ViewBuilder func lock(_ r: FileRow) -> some View {
+        let h = r.holder, since = h.map { "Since \(Calendar.current.isDateInToday($0.since) ? "today, " + $0.since.formatted(date: .omitted, time: .shortened) : day($0.since))" } ?? ""
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+                Image(systemName: "lock").font(.system(size: 11, weight: .medium))
+                Text(h.map { $0.mine ? "Checked out by you" : "Checked out by \($0.name)" } ?? "Not checked out").fontWeight(.semibold).lineLimit(1)
+            }.foregroundStyle(h.map { $0.mine ? Ink.text : Ink.accent } ?? Ink.dim)
+            Text(h.map { $0.mine ? "\(since), on this Mac. Other computers can’t submit it." : "\(since). " + (r.isChange ? "Your edits are safe here, but you can’t submit them yet." : "You can open and download it, but not submit it.") }
+                 ?? "Check it out so no other computer can submit it while you work.").foregroundStyle(Ink.dim).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            Group {
+                if let h { if h.mine { Button("Undo Check Out") { state.undoCheckOut([r.known]) } } else { Button("Take Over…") { state.taking = [r.known] } } }
+                else { Button("Check Out") { state.checkOut([r.known]) }.disabled(r.state == .new) }
+            }.buttonStyle(FlatButton(wide: true)).disabled(state.checking || state.submitting).padding(.top, 6)
+        }.font(.system(size: 12)).padding(16)
+    }
+    func fact(_ a: String, _ b: String, dim: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(a).foregroundStyle(Ink.dim).frame(width: 68, alignment: .leading)
-            Text(b).textSelection(.enabled).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 0)
+            Text(b).foregroundStyle(dim ? Ink.dim : Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 0)
         }.font(.system(size: 12))
     }
-    func version(_ path: String, _ rev: Int, _ date: Date, _ size: Int64, latest: Bool, here: Bool) -> some View {
+    func version(_ r: FileRow, _ rev: Int, _ date: Date, _ size: Int64, latest: Bool, here: Bool) -> some View {
         HStack(spacing: 10) {
             Text("v\(rev)").monospacedDigit().fontWeight(.medium).frame(width: 30, alignment: .leading)
-            VStack(alignment: .leading, spacing: 1) { Text(day(date)); Text(latest ? "\(bytes(size)), latest" : bytes(size)).foregroundStyle(Ink.dim) }
+            VStack(alignment: .leading, spacing: 1) { Text(day(date) + (state.manifest.submits.first { $0.date == date }.map { ", #\($0.number)" } ?? "")).lineLimit(1); Text(latest ? "\(bytes(size)), latest" : bytes(size)).foregroundStyle(Ink.dim) }
             Spacer()
             if here { Text("On this Mac").foregroundStyle(Ink.dim) }
             else {
-                Button("Restore") { state.restore(path, rev: rev) }.buttonStyle(.plain).foregroundStyle(Ink.accent).disabled(!state.canRestore(path, rev) || state.submitting || state.banner?.busy == true)
+                Button("Restore") { state.restore(r.known, rev: rev, at: r.state == .moved ? r.path : nil) }.buttonStyle(.plain).foregroundStyle(Ink.accent).disabled(!state.canRestore(r.known, rev) || state.submitting || state.banner?.busy == true)
                     .help("Puts this version in your project folder. Nothing there is replaced.")
             }
         }.font(.system(size: 12)).padding(.horizontal, 16).padding(.vertical, 6)
@@ -609,11 +790,12 @@ extension ProjectState {
     func url(_ path: String) -> URL { URL(fileURLWithPath: project.source).appendingPathComponent(path) }
     func picture(_ path: String) -> URL? { manifest.files[path].map { Pictures.saved(pictures, path, $0.rev) } }
     var changeRows: [FileRow] { changes.map { c in
-        FileRow(path: c.path, size: c.size, date: c.modified, state: c.kind == .added ? .added : c.kind == .updated ? (c.behind ? .behind : .updated) : c.marked ? .marked : .missing, here: c.here) } }
+        FileRow(path: c.path, size: c.size, date: c.modified, state: c.from != nil ? .moved : c.kind == .added ? .added : c.kind == .updated ? (c.behind ? .behind : c.clash ? .clash : .updated) : c.marked ? .marked : .missing, here: c.here, holder: c.kind == .added ? nil : holders[c.from ?? c.path], from: c.from) } }
     var allRows: [FileRow] {
-        let c = changeRows, seen = Set(c.map(\.path))
+        let new = Set(fresh), c = changeRows + gone.map { FileRow(path: $0.path, size: $0.size, date: $0.modified, state: .gone, here: true) } + moving.map { FileRow(path: $0.path, size: $0.size, date: $0.modified, state: .moving, here: true, holder: holders[$0.path], from: $0.from) }, seen = Set(c.flatMap { [$0.path, $0.known] })
         return c + manifest.files.filter { !$0.value.deleted && !seen.contains($0.key) }.map {
-            FileRow(path: $0.key, size: $0.value.size, date: Date(timeIntervalSince1970: Double($0.value.mtime) / 1e9), state: awayPaths.contains($0.key) ? .away : .same, here: !awayPaths.contains($0.key))
+            FileRow(path: $0.key, size: $0.value.size, date: Date(timeIntervalSince1970: Double($0.value.mtime) / 1e9), state: new.contains($0.key) ? .new : awayPaths.contains($0.key) ? .away : .same,
+                    here: !awayPaths.contains($0.key) && !new.contains($0.key), holder: holders[$0.key])
         }
     }
 }
@@ -658,17 +840,19 @@ struct ChangesView: View {
         } else {
             let rows = state.changeRows
             VStack(spacing: 0) {
-                HStack(spacing: 0) {
+                Split {
                     FileTable(rows: rows, project: state, ticked: .constant([]), picked: $picked, locked: state.submitting, ticks: false)
-                    Inspector(state: state, row: rows.first { $0.path == picked } ?? rows.first { Pictures.isImage($0.path) && $0.here } ?? rows.first, actions: true)
+                } right: {
+                    Inspector(state: state, row: rows.first { $0.path == picked } ?? rows.first { Pictures.isImage($0.path) && $0.here } ?? rows.first, actions: true, width: $0)
                 }
                 ActionBar(state: state) {
                     HStack(spacing: 8) {
-                        Text(tally(rows)).foregroundStyle(Ink.dim)
+                        let taken = rows.filter(\.isTaken), names = Set(taken.compactMap(\.holder?.name))
+                        Text(tally(rows) + (taken.isEmpty ? "" : ", \(taken.count) checked out by \(names.count == 1 ? names.first! : "other computers")")).foregroundStyle(Ink.dim)
                         Spacer(minLength: 8)
                         Button("Revert…") { state.menu = .revert([]) }.buttonStyle(FlatButton()).disabled(!rows.contains(where: \.canRevert)).help("Choose files to put back to the last submitted version")
                         if needsSignIn { Button(account.status == .expired ? "Sign In Again" : "Connect Google Drive") { account.showing = true }.buttonStyle(FlatButton(main: true)) }
-                        else { Button("Submit…") { state.menu = .submit }.buttonStyle(FlatButton(main: true)).keyboardShortcut(.return, modifiers: .command).help("Choose files to submit (⌘↩)") }
+                        else { Button("Submit…") { state.openSubmit() }.buttonStyle(FlatButton(main: true)).keyboardShortcut(.return, modifiers: .command).help("Choose files to submit (⌘↩)") }
                     }
                 }
             }
@@ -681,7 +865,7 @@ struct ChangesView: View {
 struct FilesView: View {
     @ObservedObject var state: ProjectState
     @Binding var picked: String?
-    @State private var ticked: Set<String> = []
+    @State private var ticked = Set((ProcessInfo.processInfo.environment["DEPOT_TICK"] ?? "").split(separator: ",").map(String.init))
     var body: some View {
         let rows = state.allRows
         if rows.isEmpty { Note(title: "No files yet", text: "Save something in your project folder and it will show up here.") { EmptyView() } }
@@ -690,15 +874,16 @@ struct FilesView: View {
             let marked = rows.filter { ticked.contains($0.path) }, one = rows.first { $0.path == picked }
             let on = marked.isEmpty ? one.map { [$0] } ?? [] : marked
             VStack(spacing: 0) {
-                HStack(spacing: 0) {
+                Split {
                     FileTable(rows: rows, project: state, ticked: $ticked, picked: $picked, locked: state.submitting)
-                    Inspector(state: state, row: one)
+                } right: {
+                    Inspector(state: state, row: one, width: $0)
                 }
                 ActionBar(state: state) {
                     HStack(spacing: 8) {
                         Text(on.isEmpty ? "Tick files or a folder" : marked.isEmpty ? on[0].name : "\(fileCount(on.count)) ticked, \(bytes(on.reduce(0) { $0 + $1.size }))").foregroundStyle(Ink.dim).lineLimit(1).truncationMode(.middle)
                         Spacer(minLength: 8)
-                        WorkspaceButtons(state: state, rows: on)
+                        WorkspaceButtons(state: state, rows: on, sending: marked.isEmpty ? rows : marked, some: !marked.isEmpty)
                     }
                 }
             }
@@ -710,23 +895,32 @@ struct FilesView: View {
 
 struct HistoryView: View {
     @ObservedObject var state: ProjectState
+    @ObservedObject private var widths = Widths.shared
+    @State private var from = 0.0
     @State private var number: Int?
+    @State private var find = ProcessInfo.processInfo.environment["DEPOT_FIND"] ?? ""
     @State private var shut: Set<String> = []
     @State private var path: String? = ProcessInfo.processInfo.environment["DEPOT_PICK"]
     var body: some View {
-        if let s = state.manifest.submits.last(where: { $0.number == number }) ?? state.manifest.submits.last {
+        let found = find.trimmingCharacters(in: .whitespaces).isEmpty ? state.manifest.submits : state.manifest.submits.filter { $0.matches(find) }
+        if let s = found.last(where: { $0.number == number }) ?? found.last ?? state.manifest.submits.last {
             let f = s.files.first { $0.path == path } ?? s.files.first { $0.kind != .deleted && Pictures.isImage($0.path) } ?? s.files.first
             HStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(spacing: 0) { ForEach(state.manifest.submits.reversed()) { submit($0, on: $0.number == s.number); Rule() } }
-                }.frame(width: 300)
-                Rectangle().fill(Ink.line).frame(width: 1)
+                VStack(spacing: 0) {
+                    FindField(text: $find).padding(12)
+                    Rule()
+                    if found.isEmpty { Text("No submit matches. Try a number, a word from the note or a file name.").font(.system(size: 12)).foregroundStyle(Ink.dim).lineSpacing(2).padding(16).frame(maxWidth: .infinity, alignment: .leading) }
+                    ScrollView {
+                        LazyVStack(spacing: 0) { ForEach(found.reversed()) { submit($0, on: $0.number == s.number); Rule() } }
+                    }
+                }.frame(width: widths.history)
+                Rectangle().fill(Ink.line).frame(width: 1).overlay { Grip(start: { from = widths.history }, move: { widths.history = min(420, max(200, from + $0)) }, reset: { widths.history = Widths.pane }).frame(width: 11) }.zIndex(1)
                 VStack(alignment: .leading, spacing: 0) {
                     let gone = s.files.filter { $0.kind == .deleted && state.canBringBack($0.path) }.map(\.path)
                     HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(s.note.isEmpty ? "No note" : s.note).font(.system(size: 15, weight: .semibold)).foregroundStyle(s.note.isEmpty ? Ink.dim : Ink.text).textSelection(.enabled)
-                        Text("Submit \(s.number), \(s.date.formatted(date: .long, time: .shortened))").font(.system(size: 12)).foregroundStyle(Ink.dim)
+                        Text("Submit #\(s.number), \(s.date.formatted(date: .long, time: .shortened))").font(.system(size: 12)).foregroundStyle(Ink.dim)
                     }
                     Spacer(minLength: 12)
                     if gone.count > 1 { Button("Bring Back \(fileCount(gone.count))") { state.bringBack(gone) }.buttonStyle(FlatButton()).disabled(state.submitting) }
@@ -748,7 +942,7 @@ struct HistoryView: View {
         Button { number = s.number; path = nil } label: {
             HStack(alignment: .top, spacing: 0) {
                 Rectangle().fill(on ? Ink.accent : .clear).frame(width: 3)
-                Text("\(s.number)").monospacedDigit().foregroundStyle(on ? Ink.accent : Ink.dim).fontWeight(.semibold).frame(width: 40, alignment: .trailing).padding(.trailing, 12)
+                Text("#\(s.number)").monospacedDigit().lineLimit(1).fixedSize().foregroundStyle(on ? Ink.accent : Ink.dim).fontWeight(.semibold).frame(width: 40, alignment: .trailing).padding(.trailing, 12)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(s.note.isEmpty ? "No note" : s.note).lineLimit(2).multilineTextAlignment(.leading).foregroundStyle(s.note.isEmpty ? Ink.dim : Ink.text)
                     Text("\(day(s.date)), \(fileCount(s.files.count))").font(.system(size: 11)).foregroundStyle(Ink.dim)
@@ -759,7 +953,7 @@ struct HistoryView: View {
     }
     /// The file on the Mac is only shown while it still is that version.
     func local(_ f: SubmittedFile) -> URL? {
-        guard let r = state.manifest.files[f.path], r.rev == f.rev, !r.deleted, !state.awayPaths.contains(f.path), !state.changes.contains(where: { $0.path == f.path }) else { return nil }
+        guard let r = state.manifest.files[f.path], r.rev == f.rev, !r.deleted, !state.awayPaths.contains(f.path), !state.changes.contains(where: { $0.path == f.path }), !state.fresh.contains(f.path), !state.moving.contains(where: { $0.path == f.path }) else { return nil }
         return state.url(f.path)
     }
     func file(_ f: SubmittedFile, _ guides: [TreeGuide], on: Bool) -> some View {
@@ -769,11 +963,12 @@ struct HistoryView: View {
                 Guides(guides: guides)
                 Preview(name: f.path, file: local(f), saved: Pictures.saved(state.pictures, f.path, f.rev), size: CGSize(width: 32, height: 20))
                 }
-                Text((f.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).help(f.path)
+                Text((f.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).help(f.path).layoutPriority(1)
+                Trail(text: f.from.map { trail($0, f.renamed, state.project.name) }, full: f.from).padding(.leading, -10)
                 Spacer(minLength: 12)
-                Text("v\(f.rev)").monospacedDigit().foregroundStyle(Ink.dim)
+                Text("v\(f.rev)").monospacedDigit().fixedSize().foregroundStyle(Ink.dim)
                 Text(bytes(f.size)).monospacedDigit().foregroundStyle(Ink.dim).frame(width: 76, alignment: .trailing)
-                HistoryMark(kind: f.kind).frame(width: 84, alignment: .leading).padding(.leading, 14)
+                HistoryMark(file: f).frame(width: 84, alignment: .leading).padding(.leading, 14)
             }.font(.system(size: 12.5)).padding(.horizontal, 20).frame(height: 30).background(on ? Ink.raised : .clear).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -783,7 +978,7 @@ struct HistoryView: View {
             Preview(name: f.path, file: local(f), saved: Pictures.saved(state.pictures, f.path, f.rev), size: CGSize(width: 192, height: 120)).id("\(f.path)\(f.rev)")
             VStack(alignment: .leading, spacing: 4) {
                 Text((f.path as NSString).lastPathComponent).font(.system(size: 14, weight: .semibold)).lineLimit(2)
-                Text("Version \(f.rev), \(bytes(f.size))").foregroundStyle(Ink.dim)
+                Text("Version \(f.rev), \(bytes(f.size))" + (f.from.map { ". \(f.renamed ? "Was" : "Moved from") \($0)" } ?? "")).foregroundStyle(Ink.dim).lineLimit(2).truncationMode(.middle)
                 if f.kind == .deleted && state.canBringBack(f.path) {
                     Button("Bring Back") { state.bringBack([f.path]) }.buttonStyle(FlatButton(main: true)).disabled(state.submitting).padding(.top, 8)
                     Text("Returns it to \(state.store) and your Mac, with its older versions. \(state.manifest.files[f.path]!.daysLeft() == 1 ? "1 day" : "\(state.manifest.files[f.path]!.daysLeft()) days") left.").font(.system(size: 11)).foregroundStyle(Ink.dim)
@@ -797,9 +992,20 @@ struct HistoryView: View {
     }
 }
 
+struct FindField: View {
+    @Binding var text: String
+    @FocusState private var on: Bool
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField("Find by number, note or file", text: $text).textFieldStyle(.plain).focused($on).accessibilityLabel("Find a submit")
+            if !text.isEmpty { Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Ink.dim) }.buttonStyle(.plain).accessibilityLabel("Clear") }
+        }.padding(.horizontal, 8).frame(height: 28).background(Ink.field, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(on ? Ink.accent : Ink.edge))
+    }
+}
+
 struct HistoryMark: View {
-    var kind: ChangeKind
-    var body: some View { StatusMark(state: .same).mark(kind) }
+    var file: SubmittedFile
+    var body: some View { if file.from != nil { StatusMark(state: .moved, renamed: file.renamed) } else { StatusMark(state: .same).mark(file.kind) } }
 }
 
 // MARK: Settings

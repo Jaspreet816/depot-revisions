@@ -51,9 +51,10 @@ public struct GoogleEndpoints: Sendable {
     public var auth = URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!
     public var token = URL(string: "https://oauth2.googleapis.com/token")!
     public var api = URL(string: "https://www.googleapis.com")!
+    public var revoke = URL(string: "https://oauth2.googleapis.com/revoke")!
     public init() {}
     /// Everything on one test server.
-    public init(test: URL) { auth = test.appendingPathComponent("auth"); token = test.appendingPathComponent("token"); api = test }
+    public init(test: URL) { auth = test.appendingPathComponent("auth"); token = test.appendingPathComponent("token"); api = test; revoke = test.appendingPathComponent("revoke") }
 }
 
 func formBody(_ f: [String: String]) -> Data {
@@ -79,6 +80,15 @@ public actor TokenSource {
         let t = Task { try await renew() }
         renewing = t; defer { renewing = nil }
         return try await t.value
+    }
+    /// Asks Google to cancel this sign-in and the access that came with it.
+    func revoke() async throws {
+        var r = URLRequest(url: endpoints.revoke); r.httpMethod = "POST"; r.httpBody = formBody(["token": refreshToken]); r.timeoutInterval = 30
+        r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        guard let (_, resp) = try? await URLSession.shared.data(for: r) else { throw DriveError.offline }
+        let c = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard c == 200 || c == 400 else { throw DriveError.refused(c, "log out") }   // 400: already cancelled
+        current = nil
     }
     private func renew() async throws -> String {
         var last: Error = DriveError.offline
